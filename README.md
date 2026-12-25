@@ -1,2 +1,110 @@
-# modelcache-lens
-Read-only Rust CLI/TUI to audit Ollama, Hugging Face, LM Studio and llama.cpp model storage.
+# ModelCache Lens
+
+ModelCache Lens is a read-only Rust CLI and Ratatui TUI inspector for local AI model caches.
+It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying files.
+
+![Interactive demo using synthetic fixtures](docs/demo.gif)
+
+## Features
+
+- **Explicit roots only**: Requires `--root KIND=PATH` (repeatable) with supported kinds `ollama`, `hf`, `lmstudio`, and `llamacpp`. Never scans `$HOME` or default user paths automatically.
+- **Read-only boundary-checked traversal**:
+  - Scans regular files inside each canonicalized root.
+  - Never walks symlinked directories or reads special files (FIFOs, sockets, devices).
+  - Never hashes files via symlinks.
+  - Allows Hugging Face `snapshots/<rev>/...` symlink metadata resolution **only** when the canonical target stays within the same canonical root and resolves to a regular file.
+- **Honest byte and link accounting**:
+  - Reports logical bytes (`len`) on all platforms.
+  - Reports measured allocated bytes (`blocks * 512`) on Unix and `null` elsewhere.
+  - Tracks hardlink identity via `(dev, ino)` on Unix; marks identity as `unknown` on Windows and other non-Unix platforms without unsupported assumptions.
+- **Exact duplicate detection (streaming SHA-256)**:
+  - Hashes only same-size candidate files using streaming 64 KiB reads.
+  - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
+  - Never claims reclaimable disk savings and never deletes or modifies files.
+- **Cache reference tracking**:
+  - Tracks Hugging Face snapshot references to blobs.
+  - Parses Ollama manifest JSON files to track `config.digest` and `layers[*].digest` blob references.
+  - Never claims unreferenced files are safe to delete.
+- **Terminal safety and TUI ergonomics**:
+  - Escapes control characters and Unicode bidi overrides in all terminal output.
+  - Deterministic sorting across roots, files, duplicates, references, and errors.
+  - Interactive Ratatui dashboard with row selection, detail view, automatic non-TTY fallback, and terminal restoration on exit or panic.
+
+## Install from source
+
+Install a stable Rust toolchain, then clone the repository and run:
+
+```bash
+cargo install --locked --path .
+modelcache-lens demo --tui
+```
+
+No model downloads or GPU are required for the demo.
+
+## Usage
+
+### Scan and print a text report
+
+```bash
+modelcache-lens scan \
+  --root ollama=/path/to/ollama/models \
+  --root hf=/path/to/huggingface/hub \
+  --root lmstudio=/path/to/lmstudio/models \
+  --root llamacpp=/path/to/llamacpp/models
+```
+
+### Scan and emit deterministic JSON
+
+```bash
+modelcache-lens scan --json \
+  --root ollama=/path/to/ollama/models \
+  --root hf=/path/to/huggingface/hub
+```
+
+### Launch the interactive Ratatui dashboard
+
+```bash
+modelcache-lens tui \
+  --root ollama=/path/to/ollama/models \
+  --root hf=/path/to/huggingface/hub
+```
+
+If standard input or output is not a TTY, `tui` falls back to printing the plain-text report and exits cleanly.
+
+**Dashboard controls:**
+- `Up` / `Down` or `k` / `j`: Move selected row
+- `Home` / `End` or `g` / `G`: Jump to first / last row
+- `Tab` / `Left` / `Right` or `1`-`4`: Switch between Duplicates, Roots, References, and Errors tabs
+- `q` / `Esc` / `Ctrl+C`: Quit and restore terminal
+
+### Run the synthetic demo (no persistent side effects)
+
+```bash
+modelcache-lens demo
+modelcache-lens demo --json
+modelcache-lens demo --tui
+```
+
+The `demo` command builds a temporary synthetic fixture using `tempfile::TempDir`, scans it, and removes the temporary directory automatically before exiting.
+
+## Limitations and Semantics
+
+- **Upper bound != reclaimable space**: Distinct `(dev, ino)` files on copy-on-write filesystems (APFS, Btrfs, ZFS) can share physical extents. Files with `unknown` identity (such as on Windows) are excluded from the known-object upper bound because they could be hardlinks.
+- **Unreferenced != safe to delete**: Reference tracking only inspects the roots explicitly passed on the command line. Unreferenced blobs may belong to another root, an in-progress download, or a custom tool layout.
+
+- The scanner is intended for a trusted local filesystem at rest, not an adversarial filesystem security boundary. It rechecks paths and file metadata before opening and after hashing, but concurrent rename, mount, or content changes can still make a scan incomplete. Run while model downloads are paused.
+- Files with unresolved or unavailable identity are never assumed to represent distinct physical files; Windows allocation and file identity are intentionally reported as unknown in this MVP. Directory reparse points are skipped.
+- Explicitly supplied roots should not overlap; repeated entries may appear in per-root reports. Global known-object accounting deduplicates Unix file identity.
+- Missing roots and unreadable files appear in the report; totals may be partial. Check errors before interpreting results.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+```
+
+## License
+
+MIT - see [LICENSE](LICENSE).
