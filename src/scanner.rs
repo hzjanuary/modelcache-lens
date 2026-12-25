@@ -36,6 +36,12 @@ struct RootScanContext<'a> {
 
 /// Scans all explicitly supplied cache roots read-only and returns a deterministic report.
 pub fn scan_roots(specs: &[RootSpec]) -> ScanReport {
+    scan_roots_with_duplicates(specs, true)
+}
+
+/// Inspect metadata and cache references, optionally hashing duplicate candidates.
+/// Metadata-only mode still reads bounded Ollama manifest JSON, never model contents.
+pub fn scan_roots_with_duplicates(specs: &[RootSpec], detect: bool) -> ScanReport {
     let mut sorted_specs: Vec<RootSpec> = specs.to_vec();
     sorted_specs.sort_by(|a, b| {
         a.kind
@@ -142,7 +148,11 @@ pub fn scan_roots(specs: &[RootSpec]) -> ScanReport {
 
     link_references(&mut files, &hf_snapshot_refs, &mut ollama_manifest_refs);
 
-    let (duplicate_groups, hashed_candidate_count) = detect_duplicates(&mut files, &mut errors);
+    let (duplicate_groups, hashed_candidate_count) = if detect {
+        detect_duplicates(&mut files, &mut errors)
+    } else {
+        (Vec::new(), 0)
+    };
 
     hf_snapshot_refs.sort_by(|a, b| {
         a.root_index
@@ -173,6 +183,7 @@ pub fn scan_roots(specs: &[RootSpec]) -> ScanReport {
         &duplicate_groups,
         hashed_candidate_count,
         errors.len(),
+        detect,
     );
 
     ScanReport {
@@ -818,6 +829,7 @@ fn build_scan_summary(
     duplicate_groups: &[DuplicateGroup],
     hashed_candidate_count: usize,
     error_count: usize,
+    duplicate_detection_performed: bool,
 ) -> ScanSummary {
     let ok_root_count = roots.iter().filter(|r| r.status == RootStatus::Ok).count();
     let missing_or_error_root_count = roots.len().saturating_sub(ok_root_count);
@@ -857,15 +869,17 @@ fn build_scan_summary(
         duplicate_groups.iter().fold(0u64, |acc, g| {
             acc.saturating_add(g.duplicated_known_logical_bytes_upper_bound)
         });
-    let duplicated_known_allocated_bytes_upper_bound = if cfg!(unix) {
-        Some(duplicate_groups.iter().fold(0u64, |acc, g| {
-            acc.saturating_add(g.duplicated_known_allocated_bytes_upper_bound.unwrap_or(0))
-        }))
-    } else {
-        None
-    };
+    let duplicated_known_allocated_bytes_upper_bound =
+        if duplicate_detection_performed && cfg!(unix) {
+            Some(duplicate_groups.iter().fold(0u64, |acc, g| {
+                acc.saturating_add(g.duplicated_known_allocated_bytes_upper_bound.unwrap_or(0))
+            }))
+        } else {
+            None
+        };
 
     ScanSummary {
+        duplicate_detection_performed,
         root_count: roots.len(),
         ok_root_count,
         missing_or_error_root_count,
@@ -996,8 +1010,23 @@ fn parse_hf_snapshot_path(rel_path: &str) -> Option<(String, String)> {
 
 fn is_hf_blob_rel_path(rel_path: &str) -> bool {
     let parts: Vec<&str> = rel_path.split('/').collect();
-    (parts.len() == 3 && parts[1] == "blobs" && !parts[2].is_empty())
-        || (parts.len() == 2 && parts[0] == "blobs" && !parts[1].is_empty())
+    // Shared Xet payloads use blobs/<two hex prefix>/<64 hex id>.
+    // Sidecars and the layout marker are inventory entries but not payloads.
+    if let ["blobs", prefix, id] = parts.as_slice() {
+        return prefix.len() == 2
+            && id.len() == 64
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && id.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+    }
+    let name = match parts.as_slice() {
+        [_, "blobs", name] | ["blobs", name] => *name,
+        _ => return false,
+    };
+    !name.is_empty()
+        && name != ".huggingface-shared-blobs"
+        && !name.ends_with(".refs")
+        && !name.ends_with(".lock")
+        && !name.ends_with(".incomplete")
 }
 
 fn is_ollama_manifest_rel_path(rel_path: &str) -> bool {

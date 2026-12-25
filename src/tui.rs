@@ -13,8 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::model::{FileIdentity, ScanReport};
-use crate::report::render_text_report;
+use crate::model::{FileIdentity, ScanReport, ScannedFile};
+use crate::report::{largest_files, render_text_report};
 use crate::sanitize::{format_bytes, sanitize_for_terminal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,14 +23,16 @@ pub enum ActiveTab {
     Roots,
     References,
     Errors,
+    Files,
 }
 
 impl ActiveTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Duplicates,
         Self::Roots,
         Self::References,
         Self::Errors,
+        Self::Files,
     ];
 
     fn index(self) -> usize {
@@ -39,6 +41,7 @@ impl ActiveTab {
             Self::Roots => 1,
             Self::References => 2,
             Self::Errors => 3,
+            Self::Files => 4,
         }
     }
 
@@ -64,6 +67,7 @@ pub struct DashboardApp<'a> {
     tab: ActiveTab,
     table_state: TableState,
     ref_rows: Vec<ReferenceRow>,
+    files_by_size: Vec<&'a ScannedFile>,
 }
 
 impl<'a> DashboardApp<'a> {
@@ -92,9 +96,14 @@ impl<'a> DashboardApp<'a> {
 
         let mut app = Self {
             report,
-            tab: ActiveTab::Duplicates,
+            tab: if report.summary.duplicate_detection_performed {
+                ActiveTab::Duplicates
+            } else {
+                ActiveTab::Files
+            },
             table_state: TableState::default(),
             ref_rows,
+            files_by_size: largest_files(report),
         };
         app.reset_selection();
         app
@@ -114,6 +123,7 @@ impl<'a> DashboardApp<'a> {
             ActiveTab::Roots => self.report.roots.len(),
             ActiveTab::References => self.ref_rows.len(),
             ActiveTab::Errors => self.report.errors.len(),
+            ActiveTab::Files => self.files_by_size.len(),
         }
     }
 
@@ -225,11 +235,15 @@ impl<'a> DashboardApp<'a> {
                     alloc
                 )),
             ]),
-            Line::from(format!(
-                "Duplicate groups: {} | Known-object upper bound: {} (NOT reclaimable; unknown IDs excluded)",
-                s.duplicate_group_count,
-                format_bytes(s.duplicated_known_logical_bytes_upper_bound),
-            )),
+            Line::from(if s.duplicate_detection_performed {
+                format!(
+                    "Duplicate groups: {} | Known-object upper bound: {} (NOT reclaimable; unknown IDs excluded)",
+                    s.duplicate_group_count,
+                    format_bytes(s.duplicated_known_logical_bytes_upper_bound),
+                )
+            } else {
+                "Quick mode: duplicate detection not performed".to_string()
+            }),
             Line::from(format!(
                 "HF refs: {} ({} unref blobs) | Ollama refs: {} ({} unref blobs) | Errors: {} (unref != safe to delete)",
                 self.report.references.hf_snapshot_ref_count,
@@ -249,10 +263,15 @@ impl<'a> DashboardApp<'a> {
 
     fn render_tabs(&self, frame: &mut Frame<'_>, area: Rect) {
         let titles = [
-            format!("1:Duplicates ({})", self.report.duplicate_groups.len()),
+            if self.report.summary.duplicate_detection_performed {
+                format!("1:Duplicates ({})", self.report.duplicate_groups.len())
+            } else {
+                "1:Duplicates (not checked)".to_string()
+            },
             format!("2:Roots ({})", self.report.roots.len()),
             format!("3:References ({})", self.ref_rows.len()),
             format!("4:Errors ({})", self.report.errors.len()),
+            format!("5:Files ({})", self.files_by_size.len()),
         ];
         let tabs = Tabs::new(titles)
             .select(self.tab.index())
@@ -396,6 +415,44 @@ impl<'a> DashboardApp<'a> {
                     .highlight_symbol("> ");
                 frame.render_stateful_widget(table, area, &mut self.table_state);
             }
+            ActiveTab::Files => {
+                let header = Row::new(["Root", "Kind", "Logical", "Allocated", "Refs", "Path"])
+                    .style(header_style);
+                let rows = self.files_by_size.iter().map(|f| {
+                    Row::new([
+                        Cell::from(f.root_index.to_string()),
+                        Cell::from(f.root_kind.as_str()),
+                        Cell::from(format_bytes(f.logical_bytes)),
+                        Cell::from(
+                            f.allocated_bytes
+                                .map(format_bytes)
+                                .unwrap_or_else(|| "unknown".to_string()),
+                        ),
+                        Cell::from(f.referenced_by_count.to_string()),
+                        Cell::from(sanitize_for_terminal(&f.rel_path)),
+                    ])
+                });
+                let table = Table::new(
+                    rows,
+                    [
+                        Constraint::Length(6),
+                        Constraint::Length(10),
+                        Constraint::Length(12),
+                        Constraint::Length(12),
+                        Constraint::Length(6),
+                        Constraint::Min(20),
+                    ],
+                )
+                .header(header)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Largest File Entries (logical size)"),
+                )
+                .row_highlight_style(highlight_style)
+                .highlight_symbol("> ");
+                frame.render_stateful_widget(table, area, &mut self.table_state);
+            }
             ActiveTab::Errors => {
                 let header = Row::new(["Root", "Kind", "Path", "Message"]).style(header_style);
                 let rows: Vec<Row<'_>> = self
@@ -492,6 +549,17 @@ impl<'a> DashboardApp<'a> {
                 ],
                 None => vec![Line::from("No reference selected.")],
             },
+            (ActiveTab::Files, Some(idx)) => match self.files_by_size.get(idx) {
+                Some(f) => vec![
+                    Line::from(format!("[{}] {}:{}", f.root_index, f.root_kind, sanitize_for_terminal(&f.rel_path))),
+                    Line::from(format!("Logical: {} | Allocated: {}", format_bytes(f.logical_bytes),
+                        f.allocated_bytes.map(format_bytes).unwrap_or_else(|| "unknown".to_string()))),
+                    Line::from(format!("References: {} | HF blob: {} | Ollama blob: {}", f.referenced_by_count, f.is_hf_blob, f.is_ollama_blob)),
+                    Line::from(format!("SHA-256: {}", f.sha256.as_deref().unwrap_or("not hashed"))),
+                    Line::from("File entry only; hardlinks may repeat. Not reclaimable space."),
+                ],
+                None => vec![Line::from("No file selected.")],
+            },
             (ActiveTab::Errors, Some(idx)) => match self.report.errors.get(idx) {
                 Some(e) => vec![
                     Line::from(format!("Root [{}] kind={}", e.root_index, e.kind.as_str())),
@@ -516,7 +584,7 @@ impl<'a> DashboardApp<'a> {
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect) {
     let help = Paragraph::new(
-        "Keys: Up/Down or j/k select | g/G first/last | Tab/Left/Right or 1-4 switch view | q/Esc/Ctrl+C quit",
+        "Keys: Up/Down or j/k select | g/G first/last | Tab/Left/Right or 1-5 switch view | q/Esc/Ctrl+C quit",
     )
     .style(Style::default().fg(Color::Gray));
     frame.render_widget(help, area);
@@ -592,6 +660,7 @@ pub fn run_tui(report: &ScanReport) -> io::Result<()> {
                     KeyCode::Char('2') => app.select_tab(ActiveTab::Roots),
                     KeyCode::Char('3') => app.select_tab(ActiveTab::References),
                     KeyCode::Char('4') => app.select_tab(ActiveTab::Errors),
+                    KeyCode::Char('5') => app.select_tab(ActiveTab::Files),
                     _ => {}
                 }
             }
@@ -635,7 +704,7 @@ mod tests {
                 .collect();
             assert!(!rendered.contains('\x1b'));
         }
-        assert_eq!(app.active_tab(), ActiveTab::Errors);
+        assert_eq!(app.active_tab(), ActiveTab::Files);
         assert!(app.selected_index().is_some());
     }
 }

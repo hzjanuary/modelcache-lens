@@ -21,8 +21,9 @@ It inspects explicitly supplied cache directories without scanning home director
   - Hashes only same-size candidate files using streaming 64 KiB reads.
   - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
   - Never claims reclaimable disk savings and never deletes or modifies files.
+- **Quick inventory**: Inspect metadata and bounded manifests without hashing model files; browse largest files, filter by size, or use strict exit status for automation.
 - **Cache reference tracking**:
-  - Tracks Hugging Face snapshot references to blobs.
+  - Tracks Hugging Face snapshot references through legacy and [shared Xet blob layouts](https://huggingface.co/docs/hub/en/local-cache#shared-blob-store); marker files, reference sidecars, lock files and incomplete downloads are not classified as blob payloads.
   - Parses Ollama manifest JSON files to track `config.digest` and `layers[*].digest` blob references.
   - Never claims unreferenced files are safe to delete.
 - **Terminal safety and TUI ergonomics**:
@@ -61,6 +62,16 @@ modelcache-lens scan --json \
   --root hf=/path/to/huggingface/hub
 ```
 
+### Quick inspection, largest files and automation
+
+```bash
+modelcache-lens scan --quick --root hf=/path/to/huggingface/hub
+modelcache-lens largest --root ollama=/path/to/ollama/models --limit 10 --min-bytes 1048576
+modelcache-lens scan --quick --strict --json --root hf=/path/to/huggingface/hub
+```
+
+Quick mode skips model hashing, but still reads bounded Ollama manifests and resolves HF snapshot references. JSON includes `summary.duplicate_detection_performed`; when false, empty groups and zero duplicate counts do **not** demonstrate the absence of duplicates. `largest` ranks file entries by logical bytes (not disk savings); hardlinks may repeat. `--strict` returns a nonzero status if the scan reports errors, after printing the report.
+
 ### Launch the interactive Ratatui dashboard
 
 ```bash
@@ -69,12 +80,12 @@ modelcache-lens tui \
   --root hf=/path/to/huggingface/hub
 ```
 
-If standard input or output is not a TTY, `tui` falls back to printing the plain-text report and exits cleanly.
+Use `--quick` to open the dashboard without an exact duplicate scan. If standard input or output is not a TTY, `tui` falls back to printing the plain-text report and exits cleanly.
 
 **Dashboard controls:**
 - `Up` / `Down` or `k` / `j`: Move selected row
 - `Home` / `End` or `g` / `G`: Jump to first / last row
-- `Tab` / `Left` / `Right` or `1`-`4`: Switch between Duplicates, Roots, References, and Errors tabs
+- `Tab` / `Left` / `Right` or `1`-`5`: Switch between Duplicates, Roots, References, Errors and Files (largest first) tabs
 - `q` / `Esc` / `Ctrl+C`: Quit and restore terminal
 
 ### Run the synthetic demo (no persistent side effects)
@@ -90,7 +101,7 @@ The `demo` command builds a temporary synthetic fixture using `tempfile::TempDir
 ## Limitations and Semantics
 
 - **Upper bound != reclaimable space**: Distinct `(dev, ino)` files on copy-on-write filesystems (APFS, Btrfs, ZFS) can share physical extents. Files with `unknown` identity (such as on Windows) are excluded from the known-object upper bound because they could be hardlinks.
-- **Unreferenced != safe to delete**: Reference tracking only inspects the roots explicitly passed on the command line. Unreferenced blobs may belong to another root, an in-progress download, or a custom tool layout.
+- **Unreferenced != safe to delete**: Reference tracking only inspects the roots explicitly passed on the command line. HF counts observed snapshot targets, not potentially stale shared-store .refs sidecars. Unreferenced blobs may belong to another root, an in-progress download, or a custom tool layout.
 
 - The scanner is intended for a trusted local filesystem at rest, not an adversarial filesystem security boundary. It rechecks paths and file metadata before opening and after hashing, but concurrent rename, mount, or content changes can still make a scan incomplete. Run while model downloads are paused.
 - Files with unresolved or unavailable identity are never assumed to represent distinct physical files; Windows allocation and file identity are intentionally reported as unknown in this MVP. Directory reparse points are skipped.
