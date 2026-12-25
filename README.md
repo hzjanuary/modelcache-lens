@@ -31,6 +31,24 @@ It inspects explicitly supplied cache directories without scanning home director
   - Deterministic sorting across roots, files, duplicates, references, and errors.
   - Interactive Ratatui dashboard with row selection, detail view, automatic non-TTY fallback, and terminal restoration on exit or panic.
 
+## Install a release
+
+Download the appropriate package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases).
+Each release includes SHA-256 checksums. The installers are unsigned; follow your operating system's security policies and build from source if installation is blocked.
+
+| Platform | Package | Install |
+| --- | --- | --- |
+| Debian / Ubuntu, x86-64 | .deb | sudo apt install ./filename.deb |
+| Fedora, x86-64 | .rpm | sudo dnf install ./filename.rpm |
+| macOS, Apple Silicon or Intel | .dmg | Open the matching disk image and its installer package |
+| Windows, x86-64 | .msi | Run the installer and open a new terminal |
+
+Run **modelcache-lens --version** and **modelcache-lens demo --tui** after installation.
+The packages install the CLI, not models, and do not change existing cache directories.
+On Linux uninstall with your package manager; on Windows use Installed Apps.
+On macOS the installer places the command in /usr/local/bin; follow the disk image's uninstall instructions.
+See the release notes for exact platform coverage.
+
 ## Install from source
 
 Install a stable Rust toolchain, then clone the repository and run:
