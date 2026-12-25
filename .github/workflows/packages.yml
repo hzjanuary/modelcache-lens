@@ -1,0 +1,169 @@
+name: Packages
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/**'
+      - 'packaging/**'
+      - '.github/workflows/packages.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/**'
+      - 'packaging/**'
+      - '.github/workflows/packages.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the native packages as a GitHub Release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: macos-x86_64
+            os: macos-15-intel
+          - platform: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Validate source
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Build native executable
+        run: cargo build --locked --release
+      - name: Version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+      - name: Build Linux installers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          bash packaging/linux.sh "$VERSION" target/release/modelcache-lens dist
+      - name: Install and test Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y "./dist/modelcache-lens_${VERSION}_amd64.deb"
+          test "$(modelcache-lens --version)" = "modelcache-lens $VERSION"
+          modelcache-lens demo --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["summary"]["root_count"] == 4 and d["summary"]["duplicate_group_count"] > 0'
+          sudo apt-get remove -y modelcache-lens
+          test ! -e /usr/bin/modelcache-lens
+      - name: Install and test RPM on Fedora
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD/dist:/packages:ro" -e VERSION="$VERSION" fedora:43 bash -ec '
+            dnf install -y "/packages/modelcache-lens-$VERSION-1.x86_64.rpm" python3
+            test "$(modelcache-lens --version)" = "modelcache-lens $VERSION"
+            modelcache-lens demo --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"summary\"][\"root_count\"] == 4 and d[\"summary\"][\"duplicate_group_count\"] > 0"
+            dnf remove -y modelcache-lens
+            test ! -e /usr/bin/modelcache-lens
+          '
+      - name: Build and test macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in
+            macos-arm64) arch=arm64 ;;
+            macos-x86_64) arch=x86_64 ;;
+            *) exit 1 ;;
+          esac
+          bash packaging/package-macos.sh "$VERSION" target/release/modelcache-lens dist "$arch" --smoke-test
+      - name: Build and test Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/package-windows.ps1 -Version $env:VERSION -Binary target/release/modelcache-lens.exe -OutputDirectory dist -LicensePath LICENSE -SmokeTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish tested packages
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: modelcache-lens-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          cd release-assets
+          # Require exactly one tested package for each planned OS/architecture.
+          test "$(find . -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
+          test "$(find . -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
+          test "$(find . -maxdepth 1 -name '*.dmg' | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -name '*.msi' | wc -l)" -eq 1
+          find . -maxdepth 1 -type f -printf '%f\n' | sort
+          sha256sum -- *.deb *.rpm *.dmg *.msi > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cd ..
+          # Never replace an existing tag, draft or release.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists: $tag" >&2
+            exit 1
+          fi
+          existing_tag=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [[ -n "$existing_tag" ]]; then
+            echo "Tag already exists: $tag" >&2
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "ModelCache Lens $version" --notes-file packaging/release-notes.md --draft \
+            release-assets/*.deb release-assets/*.rpm release-assets/*.dmg release-assets/*.msi release-assets/SHA256SUMS
+          gh release edit "$tag" --draft=false
+          gh release view "$tag" --json tagName,isDraft,url,assets
