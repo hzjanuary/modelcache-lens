@@ -2,7 +2,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use modelcache_lens::{
-    create_demo_fixture, render_json_report, render_text_report, run_tui, scan_roots, RootSpec,
+    create_demo_fixture, render_json_report, render_largest_files, render_text_report, run_tui,
+    scan_roots, scan_roots_with_duplicates, RootSpec,
 };
 
 #[derive(Debug, Parser)]
@@ -26,12 +27,33 @@ enum Command {
         /// Emit deterministic machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Skip SHA-256 hashing; still inspect file sizes and cache references.
+        #[arg(long)]
+        quick: bool,
+        /// Return a nonzero status if any scan errors are reported.
+        #[arg(long)]
+        strict: bool,
     },
     /// Scan explicitly supplied cache roots and launch the interactive Ratatui dashboard.
     Tui {
         /// Explicit cache root in KIND=PATH form (kind: ollama, hf, lmstudio, llamacpp).
         #[arg(long = "root", value_name = "KIND=PATH", required = true)]
         roots: Vec<RootSpec>,
+        /// Skip hashing; show metadata and references only.
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Show largest regular file entries without hashing model contents.
+    Largest {
+        /// Explicit cache root in KIND=PATH form.
+        #[arg(long = "root", value_name = "KIND=PATH", required = true)]
+        roots: Vec<RootSpec>,
+        /// Maximum number of entries to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Minimum logical file size (bytes).
+        #[arg(long, default_value_t = 0)]
+        min_bytes: u64,
     },
     /// Run against an ephemeral synthetic fixture cleaned up automatically on exit.
     Demo {
@@ -55,16 +77,32 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Command::Scan { roots, json } => {
-            let report = scan_roots(&roots);
+        Command::Scan {
+            roots,
+            json,
+            quick,
+            strict,
+        } => {
+            let report = scan_roots_with_duplicates(&roots, !quick);
             if json {
                 println!("{}", render_json_report(&report)?);
             } else {
                 print!("{}", render_text_report(&report));
             }
+            if strict && !report.errors.is_empty() {
+                return Err(format!("scan reported {} errors", report.errors.len()).into());
+            }
         }
-        Command::Tui { roots } => {
-            let report = scan_roots(&roots);
+        Command::Largest {
+            roots,
+            limit,
+            min_bytes,
+        } => {
+            let report = scan_roots_with_duplicates(&roots, false);
+            print!("{}", render_largest_files(&report, limit, min_bytes));
+        }
+        Command::Tui { roots, quick } => {
+            let report = scan_roots_with_duplicates(&roots, !quick);
             run_tui(&report)?;
         }
         Command::Demo { json, tui } => {

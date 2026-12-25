@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::model::{FileIdentity, ScanReport};
+use crate::model::{FileIdentity, ScanReport, ScannedFile};
 use crate::sanitize::{format_bytes, sanitize_for_terminal};
 
 /// Serializes a scan report as deterministic pretty-printed JSON.
@@ -47,22 +47,29 @@ pub fn render_text_report(report: &ScanReport) -> String {
         None => "null (not measured on this platform)".to_string(),
     };
     let _ = writeln!(&mut out, "Measured allocated bytes: {alloc_str}");
-    let _ = writeln!(
-        &mut out,
-        "Exact duplicate groups: {} (hashed same-size candidates: {})",
-        s.duplicate_group_count, s.hashed_candidate_count
-    );
-    let _ = writeln!(
-        &mut out,
-        "Duplicated known-object upper bound (logical): {} ({} bytes)",
-        format_bytes(s.duplicated_known_logical_bytes_upper_bound),
-        s.duplicated_known_logical_bytes_upper_bound
-    );
-    if let Some(alloc_ub) = s.duplicated_known_allocated_bytes_upper_bound {
+    if s.duplicate_detection_performed {
         let _ = writeln!(
             &mut out,
-            "Duplicated known-object upper bound (allocated): {} ({alloc_ub} bytes)",
-            format_bytes(alloc_ub)
+            "Exact duplicate groups: {} (hashed same-size candidates: {})",
+            s.duplicate_group_count, s.hashed_candidate_count
+        );
+        let _ = writeln!(
+            &mut out,
+            "Duplicated known-object upper bound (logical): {} ({} bytes)",
+            format_bytes(s.duplicated_known_logical_bytes_upper_bound),
+            s.duplicated_known_logical_bytes_upper_bound
+        );
+        if let Some(alloc_ub) = s.duplicated_known_allocated_bytes_upper_bound {
+            let _ = writeln!(
+                &mut out,
+                "Duplicated known-object upper bound (allocated): {} ({alloc_ub} bytes)",
+                format_bytes(alloc_ub)
+            );
+        }
+    } else {
+        let _ = writeln!(
+            &mut out,
+            "Exact duplicate detection: not performed (quick mode)"
         );
     }
     let _ = writeln!(
@@ -100,7 +107,9 @@ pub fn render_text_report(report: &ScanReport) -> String {
     let _ = writeln!(&mut out);
 
     let _ = writeln!(&mut out, "Exact Duplicate Groups:");
-    if report.duplicate_groups.is_empty() {
+    if !s.duplicate_detection_performed {
+        let _ = writeln!(&mut out, "  (not checked)");
+    } else if report.duplicate_groups.is_empty() {
         let _ = writeln!(&mut out, "  (none)");
     } else {
         for group in &report.duplicate_groups {
@@ -167,5 +176,66 @@ pub fn render_text_report(report: &ScanReport) -> String {
         }
     }
 
+    out
+}
+
+/// Sort regular file entries by descending logical size with deterministic ties.
+/// Hardlinks and overlapping roots may appear more than once; these are not disk savings.
+pub fn largest_files(report: &ScanReport) -> Vec<&ScannedFile> {
+    let mut files: Vec<_> = report.files.iter().collect();
+    files.sort_by(|a, b| {
+        b.logical_bytes
+            .cmp(&a.logical_bytes)
+            .then_with(|| a.root_index.cmp(&b.root_index))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    files
+}
+
+/// Compact metadata-only inventory of the largest regular file entries.
+pub fn render_largest_files(report: &ScanReport, limit: usize, min_bytes: u64) -> String {
+    let mut out = String::from("Largest file entries (logical size; read-only)\n");
+    let _ = writeln!(
+        &mut out,
+        "File entries only; hardlinks may repeat; not reclaimable space."
+    );
+    let _ = writeln!(
+        &mut out,
+        "Roots: {}/{} ok | Errors: {}",
+        report.summary.ok_root_count, report.summary.root_count, report.summary.error_count
+    );
+    for root in &report.roots {
+        let _ = writeln!(
+            &mut out,
+            "Root [{}] {}: {}",
+            root.root_index,
+            root.kind,
+            sanitize_for_terminal(root.canonical_path.as_deref().unwrap_or(&root.input_path))
+        );
+    }
+    for file in largest_files(report)
+        .into_iter()
+        .filter(|f| f.logical_bytes >= min_bytes)
+        .take(limit)
+    {
+        let _ = writeln!(
+            &mut out,
+            "{:>12} [{}] {}:{}",
+            format_bytes(file.logical_bytes),
+            file.root_index,
+            file.root_kind,
+            sanitize_for_terminal(&file.rel_path)
+        );
+    }
+    for err in &report.errors {
+        let _ = writeln!(
+            &mut out,
+            "Error [{}] {}: {} ({})",
+            err.root_index,
+            err.kind.as_str(),
+            sanitize_for_terminal(&err.path),
+            sanitize_for_terminal(&err.message)
+        );
+    }
     out
 }

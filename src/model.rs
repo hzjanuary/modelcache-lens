@@ -248,6 +248,9 @@ pub struct ScanError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSummary {
+    /// False when explicitly requested metadata-only inspection.
+    #[serde(default = "default_duplicate_detection")]
+    pub duplicate_detection_performed: bool,
     pub root_count: usize,
     pub ok_root_count: usize,
     pub missing_or_error_root_count: usize,
@@ -278,6 +281,10 @@ pub struct ScanReport {
     pub ollama_manifest_refs: Vec<OllamaManifestRef>,
     pub files: Vec<ScannedFile>,
     pub errors: Vec<ScanError>,
+}
+
+fn default_duplicate_detection() -> bool {
+    true
 }
 
 #[cfg(test)]

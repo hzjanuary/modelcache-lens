@@ -371,3 +371,153 @@ fn malformed_ollama_digest_is_not_treated_as_reference() {
         .iter()
         .any(|e| e.kind == ScanErrorKind::ManifestParseError));
 }
+
+#[test]
+fn metadata_only_scan_reports_no_duplicate_claim_and_strict_errors() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("a.gguf"), b"same").unwrap();
+    fs::write(tmp.path().join("b.gguf"), b"same").unwrap();
+    let root = format!("llamacpp={}", tmp.path().display());
+    let before = snapshot_tree(tmp.path());
+    let out = bin_cmd()
+        .args(["scan", "--quick", "--json", "--root", &root])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let r: ScanReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!r.summary.duplicate_detection_performed);
+    assert_eq!(r.summary.regular_file_count, 2);
+    assert_eq!(r.summary.hashed_candidate_count, 0);
+    assert!(r.duplicate_groups.is_empty());
+    assert!(r.files.iter().all(|f| f.sha256.is_none()));
+    assert!(r
+        .summary
+        .duplicated_known_allocated_bytes_upper_bound
+        .is_none());
+    let text = bin_cmd()
+        .args(["tui", "--quick", "--root", &root])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&text.stdout).contains("not performed"));
+    let missing = format!("hf={}", tmp.path().join("absent").display());
+    let strict = bin_cmd()
+        .args([
+            "scan", "--quick", "--json", "--strict", "--root", &root, "--root", &missing,
+        ])
+        .output()
+        .unwrap();
+    assert!(!strict.status.success());
+    let r: ScanReport = serde_json::from_slice(&strict.stdout).unwrap();
+    assert_eq!(r.summary.ok_root_count, 1);
+    assert_eq!(r.summary.error_count, 1);
+    assert_eq!(before, snapshot_tree(tmp.path()));
+}
+
+#[test]
+fn largest_inventory_limits_filters_and_ordering() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("z.gguf"), vec![0; 20]).unwrap();
+    fs::write(tmp.path().join("a.gguf"), vec![1; 20]).unwrap();
+    fs::write(tmp.path().join("small.gguf"), vec![2; 4]).unwrap();
+    let root = format!("llamacpp={}", tmp.path().display());
+    let out = bin_cmd()
+        .args([
+            "largest",
+            "--root",
+            &root,
+            "--limit",
+            "2",
+            "--min-bytes",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.find("a.gguf").unwrap() < text.find("z.gguf").unwrap());
+    assert!(!text.contains("small.gguf"));
+    let one = bin_cmd()
+        .args(["largest", "--root", &root, "--limit", "1"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(one.stdout).unwrap();
+    assert!(text.contains("a.gguf"));
+    assert!(!text.contains("z.gguf"));
+}
+
+#[test]
+fn hf_shared_layout_identifies_payload_not_sidecars() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let id = format!("ab{}", "c".repeat(62));
+    fs::create_dir_all(root.join("blobs/ab")).unwrap();
+    fs::create_dir_all(root.join("blobs/ff")).unwrap();
+    fs::create_dir_all(root.join("models--org--demo/blobs")).unwrap();
+    fs::write(root.join("blobs/.huggingface-shared-blobs"), b"1").unwrap();
+    fs::write(root.join(format!("blobs/ab/{id}")), b"payload").unwrap();
+    fs::write(root.join(format!("blobs/ab/{id}.refs")), b"sidecar").unwrap();
+    fs::write(root.join(format!("blobs/ab/{id}.lock")), b"").unwrap();
+    fs::write(root.join(format!("blobs/ab/{id}.incomplete")), b"partial").unwrap();
+    fs::write(root.join(format!("blobs/ff/{id}")), b"wrong prefix").unwrap();
+    fs::write(root.join("models--org--demo/blobs/legacy"), b"older").unwrap();
+    let report = scan_roots(&[RootSpec::new(RootKind::Hf, root)]);
+    assert_eq!(report.summary.regular_file_count, 7);
+    assert_eq!(report.references.hf_blob_count, 2);
+    assert_eq!(report.references.hf_unreferenced_blob_count, 2);
+    assert!(report
+        .files
+        .iter()
+        .any(|f| f.rel_path == format!("blobs/ab/{id}") && f.is_hf_blob));
+    assert!(
+        !report
+            .files
+            .iter()
+            .find(|f| f.rel_path.ends_with(".huggingface-shared-blobs"))
+            .unwrap()
+            .is_hf_blob
+    );
+}
+#[cfg(unix)]
+#[test]
+fn hf_shared_chain_counts_snapshots_without_reading_symlink_payloads() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("hub");
+    let id = format!("ab{}", "d".repeat(62));
+    let target = format!("blobs/ab/{id}");
+    fs::create_dir_all(root.join("blobs/ab")).unwrap();
+    fs::write(root.join(&target), b"shared model").unwrap();
+    fs::write(root.join("blobs/.huggingface-shared-blobs"), b"1").unwrap();
+    for repo in ["models--org--one", "models--org--two"] {
+        fs::create_dir_all(root.join(repo).join("blobs")).unwrap();
+        fs::create_dir_all(root.join(repo).join("snapshots/rev")).unwrap();
+        symlink(
+            format!("../../{target}"),
+            root.join(repo).join("blobs/etag"),
+        )
+        .unwrap();
+        symlink(
+            "../../blobs/etag",
+            root.join(repo).join("snapshots/rev/model.gguf"),
+        )
+        .unwrap();
+    }
+    let outside = tmp.path().join("outside.gguf");
+    fs::write(&outside, b"outside").unwrap();
+    symlink(
+        &outside,
+        root.join("models--org--one/snapshots/rev/escape.gguf"),
+    )
+    .unwrap();
+    let report = scan_roots(&[RootSpec::new(RootKind::Hf, &root)]);
+    assert_eq!(report.references.hf_blob_count, 1);
+    assert_eq!(report.references.hf_referenced_blob_count, 1);
+    assert_eq!(report.references.hf_snapshot_ref_count, 2);
+    let payload = report.files.iter().find(|f| f.rel_path == target).unwrap();
+    assert_eq!(payload.referenced_by_count, 2);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.kind == ScanErrorKind::SymlinkOutsideRoot));
+    assert_eq!(report.summary.regular_file_count, 2);
+}
