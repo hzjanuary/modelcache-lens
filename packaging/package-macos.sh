@@ -115,6 +115,7 @@ assert report["summary"]["duplicate_group_count"] >= 1
 assert report["summary"]["duplicate_detection_performed"] is True
 assert report["summary"]["error_count"] == 0
 PY
+    python3 packaging/smoke-release.py "$installed" "$version"
     # Cleanup only the exact binary and receipt created during this CI test.
     sudo -n rm -- "$installed"
     sudo -n pkgutil --forget "$pkg_id"

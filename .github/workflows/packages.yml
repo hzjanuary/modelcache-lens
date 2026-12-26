@@ -82,16 +82,18 @@ jobs:
           sudo apt-get install -y "./dist/modelcache-lens_${VERSION}_amd64.deb"
           test "$(modelcache-lens --version)" = "modelcache-lens $VERSION"
           modelcache-lens demo --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["summary"]["root_count"] == 4 and d["summary"]["duplicate_group_count"] > 0'
+          python3 packaging/smoke-release.py modelcache-lens "$VERSION"
           sudo apt-get remove -y modelcache-lens
           test ! -e /usr/bin/modelcache-lens
       - name: Install and test RPM on Fedora
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          docker run --rm -v "$PWD/dist:/packages:ro" -e VERSION="$VERSION" fedora:43 bash -ec '
+          docker run --rm -v "$PWD/dist:/packages:ro" -v "$PWD/packaging:/smoke:ro" -e VERSION="$VERSION" fedora:43 bash -ec '
             dnf install -y "/packages/modelcache-lens-$VERSION-1.x86_64.rpm" python3
             test "$(modelcache-lens --version)" = "modelcache-lens $VERSION"
             modelcache-lens demo --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"summary\"][\"root_count\"] == 4 and d[\"summary\"][\"duplicate_group_count\"] > 0"
+            python3 /smoke/smoke-release.py modelcache-lens "$VERSION"
             dnf remove -y modelcache-lens
             test ! -e /usr/bin/modelcache-lens
           '

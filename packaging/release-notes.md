@@ -1,22 +1,23 @@
-## ModelCache Lens 0.2.0
+## ModelCache Lens 0.3.0
 
-The first installable release of the read-only CLI/TUI for Ollama, Hugging Face, LM Studio and llama.cpp model caches.
+This minor release brings two new features to the installable CLI/TUI:
 
-- Exact duplicate detection remains the default; quick mode reports metadata and cache references without hashing model weights.
-- Largest-file listing, a size-sorted Files dashboard tab, and strict exit status for automation.
-- Hugging Face shared Xet payload detection and snapshot reference tracking.
+- **Offline report comparison:** compare two saved JSON reports using `modelcache-lens compare before.json after.json`, optionally with `--json`. Comparable explicit roots expose signed changes in recorded file counts, logical bytes and supported allocation/duplicate metrics. Incompatible roots or measurement semantics are identified instead of being treated as zero.
+- **Windows accounting:** supported ordinary files use handle-based allocated byte measurements and representable volume/file IDs. Hardlinks share known identity; distinct copies stay distinct. Sparse/compressed files, unrepresentable IDs and unsupported queries remain unknown.
+
+The scan schema stays at v1. When comparing older reports with new accounting notes, allocation and duplicate-group deltas are withheld. No physical-space savings or safe deletions are promised.
 
 ### Install
 
-Choose the asset matching your operating system and CPU architecture. The installers only install the command-line executable; the tool never deletes or modifies model caches or automatically scans your home directory.
+Choose the asset matching your operating system and CPU architecture. Installers install the command-line executable, not models. They do not scan your home directory or alter model caches.
 
-- Debian/Ubuntu (x86-64): install the .deb with sudo apt install ./filename.deb.
-- Fedora (x86-64): install the .rpm with sudo dnf install ./filename.rpm. Other distributions require compatible runtime libraries.
-- macOS: open the matching disk image and run the included installer package.
+- Debian/Ubuntu (x86-64): `sudo apt install ./filename.deb`.
+- Fedora (x86-64): `sudo dnf install ./filename.rpm`. Other distributions require compatible runtime libraries.
+- macOS (Apple Silicon or Intel): open the matching disk image and run the included installer package.
 - Windows (x86-64): run the MSI installer, then open a new terminal.
 
-After installation, run modelcache-lens --version and modelcache-lens demo --tui. The demo uses temporary synthetic fixtures and does not download models.
+After installation, run `modelcache-lens --version`, `modelcache-lens compare --help`, and `modelcache-lens demo --tui`. The demo uses temporary synthetic fixtures and does not download models.
 
-The release packages are not vendor-signed or notarized. Windows and macOS may present platform security warnings. Do not disable operating-system protections. If installation is blocked, use the source build instructions instead. SHA-256 checksums are provided for integrity verification; checksums are not signatures.
+The installers are not vendor-signed or notarized. Windows and macOS may present security warnings. Do not disable OS protections; build from source if installation is blocked. SHA-256 checksums verify integrity, not publisher identity.
 
-All packages were built and smoke-tested on the relevant native GitHub-hosted runners or the supported Linux container. No physical-space savings are promised; Windows physical allocation and file identity remain unknown.
+Publication requires all package build and install smoke jobs to succeed, including the installed-binary report comparison and Windows hardlink checks.

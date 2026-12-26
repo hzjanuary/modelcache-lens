@@ -157,6 +157,8 @@ try {
             # synthetic demo verifies the CLI starts and runs its real command.
             & modelcache-lens.exe demo | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Synthetic demo smoke test failed.' }
+            & python (Join-Path $PSScriptRoot 'smoke-release.py') $installedExe $Version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed CLI comparison/accounting smoke test failed.' }
             Write-Host "Install, hash, PATH, version, and synthetic demo verified."
         } finally {
             $env:Path = $originalProcessPath

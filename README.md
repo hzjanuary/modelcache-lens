@@ -35,6 +35,8 @@ It inspects explicitly supplied cache directories without scanning home director
 ## Install a release
 
 Download the appropriate package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases).
+**Feature availability:** The original v0.2.0 installers do not include offline report comparison or Windows file identity/allocation measurements. Use v0.3.0 or later when available, or build the current source with the instructions below. Check `modelcache-lens --version` and `modelcache-lens compare --help` before comparing reports.
+
 Each release includes SHA-256 checksums. The installers are unsigned; follow your operating system's security policies and build from source if installation is blocked.
 
 | Platform | Package | Install |
