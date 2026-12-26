@@ -43,8 +43,8 @@ pub fn render_text_report(report: &ScanReport) -> String {
         s.total_entry_logical_bytes
     );
     let alloc_str = match s.measured_allocated_bytes {
-        Some(bytes) => format!("{} ({bytes} bytes, Unix blocks*512)", format_bytes(bytes)),
-        None => "null (not measured on this platform)".to_string(),
+        Some(bytes) => format!("{} ({bytes} bytes)", format_bytes(bytes)),
+        None => "null (identity or allocation unavailable)".to_string(),
     };
     let _ = writeln!(&mut out, "Measured allocated bytes: {alloc_str}");
     if s.duplicate_detection_performed {
@@ -238,4 +238,29 @@ pub fn render_largest_files(report: &ScanReport, limit: usize, min_bytes: u64) -
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_demo_fixture, scan_roots};
+
+    #[test]
+    fn text_allocation_label_matches_known_or_unavailable_value() {
+        let (_tmp, roots) = create_demo_fixture().expect("demo fixture");
+        let mut report = scan_roots(&roots);
+        report.summary.measured_allocated_bytes = Some(4096);
+        let known = render_text_report(&report);
+        assert!(known.contains(&format!(
+            "Measured allocated bytes: {} (4096 bytes)",
+            format_bytes(4096)
+        )));
+        assert!(!known.contains("Unix blocks*512"));
+        report.summary.measured_allocated_bytes = None;
+        let unknown = render_text_report(&report);
+        assert!(
+            unknown.contains("Measured allocated bytes: null (identity or allocation unavailable)")
+        );
+        assert!(!unknown.contains("not measured on this platform"));
+    }
 }
