@@ -75,7 +75,7 @@ fn exact_duplicates_across_roots_and_upper_bound() {
     assert_eq!(group.logical_bytes, 4096);
     assert_eq!(group.entry_count, 2);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         assert_eq!(group.distinct_known_objects, 2);
         assert_eq!(group.unknown_identity_entries, 0);
@@ -84,7 +84,7 @@ fn exact_duplicates_across_roots_and_upper_bound() {
         assert!(group.duplicated_known_allocated_bytes_upper_bound.is_some());
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         assert_eq!(group.distinct_known_objects, 0);
         assert_eq!(group.unknown_identity_entries, 2);
@@ -130,7 +130,7 @@ fn hardlinks_excluded_from_duplicated_known_objects() {
     assert_eq!(report.summary.regular_file_count, 2);
     assert_eq!(report.summary.duplicated_known_logical_bytes_upper_bound, 0);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         assert_eq!(report.summary.distinct_known_object_count, 1);
         assert_eq!(report.summary.hashed_candidate_count, 0);
@@ -142,7 +142,7 @@ fn hardlinks_excluded_from_duplicated_known_objects() {
         assert_eq!(report.files[0].identity, report.files[1].identity);
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         assert_eq!(report.summary.distinct_known_object_count, 0);
         assert_eq!(report.summary.unknown_identity_file_count, 2);
@@ -520,4 +520,81 @@ fn hf_shared_chain_counts_snapshots_without_reading_symlink_payloads() {
         .iter()
         .any(|e| e.kind == ScanErrorKind::SymlinkOutsideRoot));
     assert_eq!(report.summary.regular_file_count, 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cli_deduplicates_hardlinks_but_counts_distinct_copies() {
+    let tmp = TempDir::new().expect("tempdir");
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let bytes = vec![0x5a; 12_345];
+    let first = a.join("original.gguf");
+    fs::write(&first, &bytes).unwrap();
+    fs::hard_link(&first, b.join("alias.gguf")).unwrap();
+    fs::write(b.join("copy.gguf"), &bytes).unwrap();
+    let before = snapshot_tree(tmp.path());
+    let a_root = format!("llamacpp={}", a.display());
+    let b_root = format!("lmstudio={}", b.display());
+
+    let quick = bin_cmd()
+        .args([
+            "scan", "--quick", "--json", "--root", &a_root, "--root", &b_root,
+        ])
+        .output()
+        .unwrap();
+    assert!(quick.status.success());
+    let quick: ScanReport = serde_json::from_slice(&quick.stdout).unwrap();
+    assert_eq!(quick.summary.regular_file_count, 3);
+    assert_eq!(quick.summary.distinct_known_object_count, 2);
+    assert_eq!(quick.summary.unknown_identity_file_count, 0);
+    assert_eq!(quick.summary.hashed_candidate_count, 0);
+    assert!(quick.files.iter().all(|f| f.sha256.is_none()));
+    let find = |name: &str| quick.files.iter().find(|f| f.rel_path == name).unwrap();
+    let original = find("original.gguf");
+    let alias = find("alias.gguf");
+    let copy = find("copy.gguf");
+    assert_eq!(original.identity, alias.identity);
+    assert_ne!(original.identity, copy.identity);
+    let original_alloc = original.allocated_bytes.expect("Windows allocation");
+    let copy_alloc = copy.allocated_bytes.expect("Windows allocation");
+    assert!(original_alloc >= bytes.len() as u64);
+    assert!(copy_alloc >= bytes.len() as u64);
+    assert_eq!(alias.allocated_bytes, Some(original_alloc));
+    assert_eq!(
+        quick.summary.measured_allocated_bytes,
+        Some(original_alloc + copy_alloc)
+    );
+    assert_eq!(
+        quick.summary.total_entry_logical_bytes,
+        3 * bytes.len() as u64
+    );
+    assert_eq!(
+        quick.summary.unique_known_logical_bytes,
+        2 * bytes.len() as u64
+    );
+
+    let full = bin_cmd()
+        .args(["scan", "--json", "--root", &a_root, "--root", &b_root])
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+    let full: ScanReport = serde_json::from_slice(&full.stdout).unwrap();
+    assert_eq!(full.summary.error_count, 0);
+    assert_eq!(full.summary.hashed_candidate_count, 2);
+    assert_eq!(full.duplicate_groups.len(), 1);
+    let group = &full.duplicate_groups[0];
+    assert_eq!(group.entry_count, 3);
+    assert_eq!(group.distinct_known_objects, 2);
+    assert_eq!(
+        group.duplicated_known_logical_bytes_upper_bound,
+        bytes.len() as u64
+    );
+    assert_eq!(
+        group.duplicated_known_allocated_bytes_upper_bound,
+        Some(original_alloc.max(copy_alloc))
+    );
+    assert_eq!(before, snapshot_tree(tmp.path()));
 }
