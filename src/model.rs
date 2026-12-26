@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA_VERSION: u32 = 1;
 
 pub const UPPER_BOUND_NOTE: &str = "Upper bound counts only duplicated distinct known-file \
-objects (Unix dev/ino); unknown identities are excluded, CoW/reflink sharing is not measured, \
+objects (Unix dev/ino or representable Windows volume/file ID); unknown identities are excluded, CoW/reflink sharing is not measured, \
 and this is NOT a reclaimable space estimate.";
 
 pub const REFERENCE_NOTE: &str = "Reference counts reflect only explicitly supplied roots. \
