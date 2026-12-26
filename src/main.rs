@@ -1,8 +1,10 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use modelcache_lens::{
-    create_demo_fixture, render_json_report, render_largest_files, render_text_report, run_tui,
+    compare_reports, create_demo_fixture, load_scan_report, render_json_comparison,
+    render_json_report, render_largest_files, render_text_comparison, render_text_report, run_tui,
     scan_roots, scan_roots_with_duplicates, RootSpec,
 };
 
@@ -55,6 +57,16 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         min_bytes: u64,
     },
+    /// Compare two saved JSON scan reports, without accessing cache roots.
+    Compare {
+        /// Earlier JSON report (from scan --json).
+        before: PathBuf,
+        /// Later JSON report (from scan --json).
+        after: PathBuf,
+        /// Emit a deterministic machine-readable comparison.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run against an ephemeral synthetic fixture cleaned up automatically on exit.
     Demo {
         /// Emit deterministic machine-readable JSON.
@@ -104,6 +116,20 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Tui { roots, quick } => {
             let report = scan_roots_with_duplicates(&roots, !quick);
             run_tui(&report)?;
+        }
+        Command::Compare {
+            before,
+            after,
+            json,
+        } => {
+            let before = load_scan_report(&before)?;
+            let after = load_scan_report(&after)?;
+            let comparison = compare_reports(&before, &after)?;
+            if json {
+                println!("{}", render_json_comparison(&comparison)?);
+            } else {
+                print!("{}", render_text_comparison(&comparison));
+            }
         }
         Command::Demo { json, tui } => {
             let (_temp_dir, roots) = create_demo_fixture()?;
