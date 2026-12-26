@@ -1,3 +1,4 @@
+pub mod compare;
 pub mod demo;
 pub mod model;
 pub mod report;
@@ -5,6 +6,9 @@ pub mod sanitize;
 pub mod scanner;
 pub mod tui;
 
+pub use compare::{
+    compare_reports, load_scan_report, render_json_comparison, render_text_comparison,
+};
 pub use demo::create_demo_fixture;
 pub use model::{
     DuplicateEntry, DuplicateGroup, FileIdentity, HfSnapshotRef, OllamaManifestRef,

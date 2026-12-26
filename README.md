@@ -7,7 +7,7 @@ It inspects explicitly supplied cache directories without scanning home director
 
 ## Features
 
-- **Explicit roots only**: Requires `--root KIND=PATH` (repeatable) with supported kinds `ollama`, `hf`, `lmstudio`, and `llamacpp`. Never scans `$HOME` or default user paths automatically.
+- **Explicit roots only**: Scan commands require `--root KIND=PATH` (repeatable) with supported kinds `ollama`, `hf`, `lmstudio`, and `llamacpp`. Never scans `$HOME` or default user paths automatically.
 - **Read-only boundary-checked traversal**:
   - Scans regular files inside each canonicalized root.
   - Never walks symlinked directories or reads special files (FIFOs, sockets, devices).
@@ -22,6 +22,7 @@ It inspects explicitly supplied cache directories without scanning home director
   - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
   - Never claims reclaimable disk savings and never deletes or modifies files.
 - **Quick inventory**: Inspect metadata and bounded manifests without hashing model files; browse largest files, filter by size, or use strict exit status for automation.
+- **Offline report comparison**: Compare two saved JSON scans to inspect recorded size, count and duplicate-group changes without touching cache paths.
 - **Cache reference tracking**:
   - Tracks Hugging Face snapshot references through legacy and [shared Xet blob layouts](https://huggingface.co/docs/hub/en/local-cache#shared-blob-store); marker files, reference sidecars, lock files and incomplete downloads are not classified as blob payloads.
   - Parses Ollama manifest JSON files to track `config.digest` and `layers[*].digest` blob references.
@@ -89,6 +90,24 @@ modelcache-lens scan --quick --strict --json --root hf=/path/to/huggingface/hub
 ```
 
 Quick mode skips model hashing, but still reads bounded Ollama manifests and resolves HF snapshot references. JSON includes `summary.duplicate_detection_performed`; when false, empty groups and zero duplicate counts do **not** demonstrate the absence of duplicates. `largest` ranks file entries by logical bytes (not disk savings); hardlinks may repeat. `--strict` returns a nonzero status if the scan reports errors, after printing the report.
+
+### Compare saved reports (offline)
+
+Save snapshots over time, then compare them without reopening any cache paths:
+
+```bash
+modelcache-lens scan --json --root hf=/path/to/huggingface/hub > before.json
+# Later, after your usual model/cache activity:
+modelcache-lens scan --json --root hf=/path/to/huggingface/hub > after.json
+modelcache-lens compare before.json after.json
+modelcache-lens compare before.json after.json --json
+```
+
+Only the two explicitly named JSON files are read. Root pairs must have the same recorded kind, input path and canonical path, be unambiguous, have status `ok`, and contain no recorded scan errors. Use the same explicit root arguments for each snapshot. Unmatched, missing, error, repeated or incompatible roots are shown separately; they are **not** interpreted as empty directories. Global deltas are withheld unless every root is comparable. Otherwise, unaffected root pairs can still be compared.
+
+The comparison reports signed `after - before` differences for regular file entry counts and logical entry bytes. Allocation differences are shown only when both snapshots report complete identity and allocation data with matching accounting notes. Duplicate-group differences require full duplicate detection in both reports, comparable roots and matching accounting notes; an empty quick report never means duplicates are absent. The JSON output uses `null` for unavailable deltas; malformed or unsupported scan JSON returns a nonzero exit status. Incompatible but structurally valid snapshots still produce a diagnostic comparison.
+
+This compares **recorded aggregate measurements**, not content changes, physical disk savings, renames or deletion recommendations. Equal recorded paths do not establish the same machine or filesystem; compare snapshots from a consistent environment and scanner version.
 
 ### Launch the interactive Ratatui dashboard
 
