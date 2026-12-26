@@ -217,7 +217,7 @@ impl<'a> DashboardApp<'a> {
         let alloc = s
             .measured_allocated_bytes
             .map(format_bytes)
-            .unwrap_or_else(|| "null (non-Unix)".to_string());
+            .unwrap_or_else(|| "null (unavailable)".to_string());
         let lines = vec![
             Line::from(vec![
                 Span::styled(
@@ -706,5 +706,29 @@ mod tests {
         }
         assert_eq!(app.active_tab(), ActiveTab::Files);
         assert!(app.selected_index().is_some());
+    }
+
+    #[test]
+    fn dashboard_allocation_label_matches_known_or_unavailable_value() {
+        let (_tmp, roots) = create_demo_fixture().expect("demo fixture");
+        let mut report = scan_roots(&roots);
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).expect("test terminal");
+        for (value, expected) in [
+            (Some(4096), format_bytes(4096)),
+            (None, "null (unavailable)".to_string()),
+        ] {
+            report.summary.measured_allocated_bytes = value;
+            let mut app = DashboardApp::new(&report);
+            terminal.draw(|frame| app.draw(frame)).expect("draw");
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(rendered.contains(&format!("Alloc: {expected}")));
+            assert!(!rendered.contains("non-Unix"));
+        }
     }
 }

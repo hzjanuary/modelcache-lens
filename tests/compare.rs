@@ -350,3 +350,40 @@ fn signed_delta_can_represent_the_full_unsigned_byte_range() {
     let rendered = modelcache_lens::render_json_comparison(&comparison).unwrap();
     assert!(rendered.contains("\"delta\": -18446744073709551615"));
 }
+
+#[test]
+fn historical_schema_one_accounting_note_preserves_logical_deltas_only() {
+    // The exact pre-Windows-accounting note from the v0.2.0 scan schema.
+    const OLD_ACCOUNTING: &str = "Upper bound counts only duplicated distinct known-file \
+objects (Unix dev/ino); unknown identities are excluded, CoW/reflink sharing is not measured, \
+and this is NOT a reclaimable space estimate.";
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("cache");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.gguf"), b"old").unwrap();
+
+    let spec = [RootSpec::new(RootKind::LlamaCpp, &root)];
+    let mut before = scan_roots(&spec);
+    before.summary.upper_bound_note = OLD_ACCOUNTING.into();
+    let old_path = tmp.path().join("old.json");
+    save(&old_path, &before);
+
+    fs::write(root.join("b.gguf"), b"new!").unwrap();
+    let after = scan_roots(&spec);
+    assert_ne!(after.summary.upper_bound_note, OLD_ACCOUNTING);
+    let new_path = tmp.path().join("new.json");
+    save(&new_path, &after);
+
+    let result = cli_compare(&old_path, &new_path, true);
+    assert!(result.status.success());
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["roots_comparable"], true);
+    assert_eq!(result["regular_file_count"]["delta"], 1);
+    assert_eq!(result["total_entry_logical_bytes"]["delta"], 4);
+    assert_eq!(result["roots"][0]["total_entry_logical_bytes"]["delta"], 4);
+    assert_eq!(result["duplicate_status"], "incompatible_accounting");
+    assert!(result["duplicate_group_count"].is_null());
+    assert!(result["measured_allocated_bytes"].is_null());
+    assert!(result["roots"][0]["measured_allocated_bytes"].is_null());
+}

@@ -254,14 +254,7 @@ fn build_ok_root_summary(
     let unique_known_logical_bytes = known_objects
         .values()
         .fold(0u64, |acc, (logical, _)| acc.saturating_add(*logical));
-    let measured_allocated_bytes = if cfg!(unix) {
-        let total = known_objects.values().fold(0u64, |acc, (_, alloc)| {
-            acc.saturating_add(alloc.unwrap_or(0))
-        });
-        Some(total)
-    } else {
-        None
-    };
+    let measured_allocated_bytes = measured_allocation(&known_objects, unknown_identity_file_count);
 
     RootSummary {
         root_index,
@@ -430,8 +423,7 @@ fn handle_regular_file(
     ctx: &mut RootScanContext<'_>,
 ) {
     let logical_bytes = meta.len();
-    let allocated_bytes = file_allocated_bytes(meta);
-    let identity = file_identity(meta);
+    let (identity, allocated_bytes) = file_measurements(&path, ctx.canonical_root, meta);
     let is_hf_blob = ctx.root_kind == RootKind::Hf && is_hf_blob_rel_path(&rel_path);
     let is_ollama_blob = ctx.root_kind == RootKind::Ollama && is_ollama_blob_rel_path(&rel_path);
 
@@ -447,7 +439,7 @@ fn handle_regular_file(
             });
         }
     } else if ctx.root_kind == RootKind::Ollama && is_ollama_manifest_rel_path(&rel_path) {
-        parse_ollama_manifest(&rel_path, &path, meta, ctx);
+        parse_ollama_manifest(&rel_path, &path, meta, identity, ctx);
     }
 
     ctx.files.push(InternalFile {
@@ -473,6 +465,7 @@ fn parse_ollama_manifest(
     rel_path: &str,
     full_path: &Path,
     expected: &fs::Metadata,
+    identity: FileIdentity,
     ctx: &mut RootScanContext<'_>,
 ) {
     let root_index = ctx.root_index;
@@ -496,7 +489,7 @@ fn parse_ollama_manifest(
             full_path,
             root,
             expected.len(),
-            file_identity(expected),
+            identity,
             expected.modified().ok(),
         )?;
         let mut data = String::new();
@@ -760,11 +753,8 @@ fn detect_duplicates(
 fn compute_group_allocated_upper_bound(
     known_allocs: &BTreeMap<(u64, u64), Option<u64>>,
 ) -> Option<u64> {
-    if !cfg!(unix) {
+    if !cfg!(any(unix, windows)) || known_allocs.is_empty() {
         return None;
-    }
-    if known_allocs.len() < 2 {
-        return Some(0);
     }
     let mut sum = 0u64;
     let mut min_alloc = u64::MAX;
@@ -857,23 +847,17 @@ fn build_scan_summary(
     let unique_known_logical_bytes = known_objects
         .values()
         .fold(0u64, |acc, (logical, _)| acc.saturating_add(*logical));
-    let measured_allocated_bytes = if cfg!(unix) {
-        Some(known_objects.values().fold(0u64, |acc, (_, alloc)| {
-            acc.saturating_add(alloc.unwrap_or(0))
-        }))
-    } else {
-        None
-    };
+    let measured_allocated_bytes = measured_allocation(&known_objects, unknown_identity_file_count);
 
     let duplicated_known_logical_bytes_upper_bound =
         duplicate_groups.iter().fold(0u64, |acc, g| {
             acc.saturating_add(g.duplicated_known_logical_bytes_upper_bound)
         });
     let duplicated_known_allocated_bytes_upper_bound =
-        if duplicate_detection_performed && cfg!(unix) {
-            Some(duplicate_groups.iter().fold(0u64, |acc, g| {
-                acc.saturating_add(g.duplicated_known_allocated_bytes_upper_bound.unwrap_or(0))
-            }))
+        if duplicate_detection_performed && cfg!(any(unix, windows)) {
+            duplicate_groups.iter().try_fold(0u64, |acc, g| {
+                Some(acc.saturating_add(g.duplicated_known_allocated_bytes_upper_bound?))
+            })
         } else {
             None
         };
@@ -925,10 +909,13 @@ fn checked_open(
         meta.is_file()
             && !is_link_or_reparse(meta)
             && meta.len() == len
-            && file_identity(meta) == id
             && meta.modified().ok() == modified
     };
-    if !path_ok() || !matches(&fs::symlink_metadata(path)?) {
+    if !path_ok() {
+        return Err(io::Error::other("file changed or left root; skipped"));
+    }
+    let before = fs::symlink_metadata(path)?;
+    if !matches(&before) || !path_identity_matches(&before, id) {
         return Err(io::Error::other("file changed or left root; skipped"));
     }
     let mut opts = fs::OpenOptions::new();
@@ -944,7 +931,8 @@ fn checked_open(
         opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     let file = opts.open(path)?;
-    if !matches(&file.metadata()?) || !path_ok() {
+    let opened_meta = file.metadata()?;
+    if !matches(&opened_meta) || open_file_identity(&file, &opened_meta) != id || !path_ok() {
         return Err(io::Error::other("file changed during open; skipped"));
     }
     Ok(file)
@@ -976,7 +964,7 @@ fn hash_regular_file(item: &InternalFile) -> io::Result<String> {
     if read_total != item.file.logical_bytes
         || after.len() != item.file.logical_bytes
         || after.modified().ok() != item.modified
-        || file_identity(&after) != item.file.identity
+        || open_file_identity(&file, &after) != item.file.identity
     {
         return Err(io::Error::other("file changed during hash"));
     }
@@ -1050,8 +1038,23 @@ fn normalize_sha256_digest(digest: &str) -> Option<(String, String)> {
     Some((format!("sha256:{lower}"), format!("blobs/sha256-{lower}")))
 }
 
+fn measured_allocation(
+    known_objects: &BTreeMap<(u64, u64), (u64, Option<u64>)>,
+    unknown_identity_file_count: usize,
+) -> Option<u64> {
+    if !cfg!(any(unix, windows)) || unknown_identity_file_count != 0 {
+        return None;
+    }
+    // Do not silently substitute zero for unavailable allocation metadata.
+    known_objects
+        .values()
+        .try_fold(0u64, |acc, (_, allocated)| {
+            Some(acc.saturating_add((*allocated)?))
+        })
+}
+
 #[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> FileIdentity {
+fn metadata_identity(meta: &fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;
     FileIdentity::Known {
         dev: meta.dev(),
@@ -1059,18 +1062,208 @@ fn file_identity(meta: &fs::Metadata) -> FileIdentity {
     }
 }
 
-#[cfg(not(unix))]
-fn file_identity(_meta: &fs::Metadata) -> FileIdentity {
+#[cfg(not(any(unix, windows)))]
+fn metadata_identity(_meta: &fs::Metadata) -> FileIdentity {
     FileIdentity::Unknown
 }
 
-#[cfg(unix)]
-fn file_allocated_bytes(meta: &fs::Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(meta.blocks().saturating_mul(512))
+#[cfg(not(windows))]
+fn path_identity_matches(meta: &fs::Metadata, expected: FileIdentity) -> bool {
+    metadata_identity(meta) == expected
 }
 
-#[cfg(not(unix))]
-fn file_allocated_bytes(_meta: &fs::Metadata) -> Option<u64> {
-    None
+#[cfg(windows)]
+fn path_identity_matches(_meta: &fs::Metadata, _expected: FileIdentity) -> bool {
+    // Stable Windows IDs require an open handle; validate it after opening.
+    true
+}
+
+#[cfg(not(windows))]
+fn open_file_identity(_file: &fs::File, meta: &fs::Metadata) -> FileIdentity {
+    metadata_identity(meta)
+}
+
+#[cfg(windows)]
+fn open_file_identity(file: &fs::File, _meta: &fs::Metadata) -> FileIdentity {
+    windows_file_identity(file)
+}
+
+#[cfg(unix)]
+fn file_measurements(
+    _path: &Path,
+    _root: &Path,
+    meta: &fs::Metadata,
+) -> (FileIdentity, Option<u64>) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        metadata_identity(meta),
+        Some(meta.blocks().saturating_mul(512)),
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_measurements(
+    _path: &Path,
+    _root: &Path,
+    _meta: &fs::Metadata,
+) -> (FileIdentity, Option<u64>) {
+    (FileIdentity::Unknown, None)
+}
+
+#[cfg(windows)]
+fn file_measurements(path: &Path, root: &Path, meta: &fs::Metadata) -> (FileIdentity, Option<u64>) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let unknown = (FileIdentity::Unknown, None);
+    let path_ok = || fs::canonicalize(path).is_ok_and(|p| p.starts_with(root));
+    if !path_ok() {
+        return unknown;
+    }
+    // Attribute access is sufficient for both queries; quick scan need not
+    // request data access, and this handle never follows the final reparse point.
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return unknown,
+    };
+    let Ok(current) = file.metadata() else {
+        return unknown;
+    };
+    if !current.is_file()
+        || is_link_or_reparse(&current)
+        || current.len() != meta.len()
+        || current.modified().ok() != meta.modified().ok()
+        || !path_ok()
+    {
+        return unknown;
+    }
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE,
+    };
+    // Standard allocation is not a validated physical measurement for sparse
+    // or compressed Windows streams. Keep their allocation explicitly unknown.
+    let allocated = if current.file_attributes()
+        & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)
+        == 0
+    {
+        windows_allocation(&file, meta.len())
+    } else {
+        None
+    };
+    (windows_file_identity(&file), allocated)
+}
+
+#[cfg(windows)]
+fn windows_file_identity(file: &fs::File) -> FileIdentity {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
+    let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: file owns a live handle, and info supplies correctly sized/aligned
+    // writable storage for FileIdInfo. Read it only after reported success.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return FileIdentity::Unknown;
+    }
+    // SAFETY: success means the requested structure was initialized.
+    let info = unsafe { info.assume_init() };
+    windows_identity_from_id(info.VolumeSerialNumber, info.FileId.Identifier)
+}
+
+// NTFS FileId128 has a zero high half. Never truncate a full 128-bit ID into
+// the existing report's 64-bit inode field, nor accept an all-zero sentinel.
+#[cfg(any(windows, test))]
+fn windows_identity_from_id(volume_serial: u64, id: [u8; 16]) -> FileIdentity {
+    if id[8..].iter().any(|&byte| byte != 0) {
+        return FileIdentity::Unknown;
+    }
+    let ino = u64::from_le_bytes(id[..8].try_into().expect("8-byte prefix"));
+    if ino == 0 {
+        return FileIdentity::Unknown;
+    }
+    FileIdentity::Known {
+        dev: volume_serial,
+        ino,
+    }
+}
+
+#[cfg(windows)]
+fn windows_allocation(file: &fs::File, logical_bytes: u64) -> Option<u64> {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+
+    let mut info = MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+    // SAFETY: same handle lifetime and output buffer conditions as FileIdInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: success means the requested structure was initialized.
+    let info = unsafe { info.assume_init() };
+    if info.Directory || info.DeletePending || u64::try_from(info.EndOfFile).ok()? != logical_bytes
+    {
+        return None;
+    }
+    u64::try_from(info.AllocationSize).ok()
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn windows_id_never_truncates_or_accepts_zero_sentinel() {
+        assert_eq!(windows_identity_from_id(42, [0; 16]), FileIdentity::Unknown);
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&123u64.to_le_bytes());
+        assert_eq!(
+            windows_identity_from_id(42, bytes),
+            FileIdentity::Known { dev: 42, ino: 123 }
+        );
+        bytes[8] = 1;
+        assert_eq!(windows_identity_from_id(42, bytes), FileIdentity::Unknown);
+    }
+
+    #[test]
+    fn unknown_identity_or_allocation_is_not_counted_as_zero() {
+        let known = BTreeMap::from([((1, 2), (1024, Some(4096))), ((1, 3), (1024, None))]);
+        assert_eq!(measured_allocation(&known, 0), None);
+        assert_eq!(measured_allocation(&BTreeMap::new(), 1), None);
+        assert_eq!(
+            compute_group_allocated_upper_bound(&BTreeMap::from([
+                ((1, 2), Some(4096)),
+                ((1, 3), None)
+            ])),
+            None
+        );
+    }
 }

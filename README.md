@@ -15,8 +15,8 @@ It inspects explicitly supplied cache directories without scanning home director
   - Allows Hugging Face `snapshots/<rev>/...` symlink metadata resolution **only** when the canonical target stays within the same canonical root and resolves to a regular file.
 - **Honest byte and link accounting**:
   - Reports logical bytes (`len`) on all platforms.
-  - Reports measured allocated bytes (`blocks * 512`) on Unix and `null` elsewhere.
-  - Tracks hardlink identity via `(dev, ino)` on Unix; marks identity as `unknown` on Windows and other non-Unix platforms without unsupported assumptions.
+  - Reports allocated file bytes (`blocks * 512` on Unix, handle-based `FileStandardInfo.AllocationSize` for supported ordinary Windows files); unavailable values are `null`.
+  - Tracks hardlinks via `(dev, ino)` on Unix and representable volume/file IDs on Windows; unsupported identities remain `unknown`.
 - **Exact duplicate detection (streaming SHA-256)**:
   - Hashes only same-size candidate files using streaming 64 KiB reads.
   - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
@@ -105,7 +105,7 @@ modelcache-lens compare before.json after.json --json
 
 Only the two explicitly named JSON files are read. Root pairs must have the same recorded kind, input path and canonical path, be unambiguous, have status `ok`, and contain no recorded scan errors. Use the same explicit root arguments for each snapshot. Unmatched, missing, error, repeated or incompatible roots are shown separately; they are **not** interpreted as empty directories. Global deltas are withheld unless every root is comparable. Otherwise, unaffected root pairs can still be compared.
 
-The comparison reports signed `after - before` differences for regular file entry counts and logical entry bytes. Allocation differences are shown only when both snapshots report complete identity and allocation data with matching accounting notes. Duplicate-group differences require full duplicate detection in both reports, comparable roots and matching accounting notes; an empty quick report never means duplicates are absent. The JSON output uses `null` for unavailable deltas; malformed or unsupported scan JSON returns a nonzero exit status. Incompatible but structurally valid snapshots still produce a diagnostic comparison.
+The comparison reports signed `after - before` differences for regular file entry counts and logical entry bytes. Allocation differences are shown only when both snapshots report complete identity and allocation data with matching accounting notes. Duplicate-group differences require full duplicate detection in both reports, comparable roots and matching accounting notes; an empty quick report never means duplicates are absent. An accounting-note change between scanner versions (including the introduction of Windows file identity/allocation support) suppresses allocation and duplicate-group differences while preserving comparable entry-count and logical-byte differences. The JSON output uses `null` for unavailable deltas; malformed or unsupported scan JSON returns a nonzero exit status. Incompatible but structurally valid snapshots still produce a diagnostic comparison.
 
 This compares **recorded aggregate measurements**, not content changes, physical disk savings, renames or deletion recommendations. Equal recorded paths do not establish the same machine or filesystem; compare snapshots from a consistent environment and scanner version.
 
@@ -137,12 +137,12 @@ The `demo` command builds a temporary synthetic fixture using `tempfile::TempDir
 
 ## Limitations and Semantics
 
-- **Upper bound != reclaimable space**: Distinct `(dev, ino)` files on copy-on-write filesystems (APFS, Btrfs, ZFS) can share physical extents. Files with `unknown` identity (such as on Windows) are excluded from the known-object upper bound because they could be hardlinks.
+- **Upper bound != reclaimable space**: Distinct known file IDs on copy-on-write filesystems (APFS, Btrfs, ZFS, ReFS) can share physical extents. Files with `unknown` identity are excluded from the known-object upper bound because they could be hardlinks.
 - **Unreferenced != safe to delete**: Reference tracking only inspects the roots explicitly passed on the command line. HF counts observed snapshot targets, not potentially stale shared-store .refs sidecars. Unreferenced blobs may belong to another root, an in-progress download, or a custom tool layout.
 
 - The scanner is intended for a trusted local filesystem at rest, not an adversarial filesystem security boundary. It rechecks paths and file metadata before opening and after hashing, but concurrent rename, mount, or content changes can still make a scan incomplete. Run while model downloads are paused.
-- Files with unresolved or unavailable identity are never assumed to represent distinct physical files; Windows allocation and file identity are intentionally reported as unknown in this MVP. Directory reparse points are skipped.
-- Explicitly supplied roots should not overlap; repeated entries may appear in per-root reports. Global known-object accounting deduplicates Unix file identity.
+- Files with unresolved or unavailable identity are never assumed to represent distinct physical files. Windows queries [FileIdInfo](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info) and [FileStandardInfo](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info) on a read-attributes-only handle; the v1 JSON `dev`/`ino` fields hold the volume serial and low 64 bits only when the full file ID has a zero upper half (the documented NTFS layout). IDs requiring 128 bits, zero IDs, and failed queries remain unknown; IDs are not durable across file deletion/recreation or across computers. No 128-bit truncation or legacy index fallback. Directory reparse points are skipped. Windows sparse/compressed files retain unknown allocation; metadata overhead, alternate streams, and extent sharing are not measured. If any file identity or allocation in a root/global count is unavailable, its allocated total is `null`, not a partial sum.
+- Explicitly supplied roots should not overlap; repeated entries may appear in per-root reports. Global known-object accounting deduplicates supported file identities within a scan.
 - Missing roots and unreadable files appear in the report; totals may be partial. Check errors before interpreting results.
 
 ## Development
