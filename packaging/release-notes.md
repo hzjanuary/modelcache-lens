@@ -1,23 +1,12 @@
-## ModelCache Lens 0.3.0
+## ModelCache Lens 0.4.0
 
-This minor release brings two new features to the installable CLI/TUI:
+ModelCache Lens now offers an optional **native Rust desktop application built with GPUI Kit** alongside the lightweight CLI and Ratatui TUI. Choose providers and explicit cache folders using native dialogs, run metadata-only or exact SHA-256 scans without blocking the window, and explore root allocation, searchable largest files, duplicate groups, references and issues. Switch between dark and light themes. Save a new JSON report outside selected cache folders or compare two saved reports offline.
 
-- **Offline report comparison:** compare two saved JSON reports using `modelcache-lens compare before.json after.json`, optionally with `--json`. Comparable explicit roots expose signed changes in recorded file counts, logical bytes and supported allocation/duplicate metrics. Incompatible roots or measurement semantics are identified instead of being treated as zero.
-- **Windows accounting:** supported ordinary files use handle-based allocated byte measurements and representable volume/file IDs. Hardlinks share known identity; distinct copies stay distinct. Sparse/compressed files, unrepresentable IDs and unsupported queries remain unknown.
+All three interfaces share the same read-only scanning engine and report schema. Unavailable allocation and unchecked duplicate detection are not zero; duplicated known-object upper bounds are not reclaimable disk space. No models are deleted, modified or downloaded. Reports contain local filesystem paths.
 
-The scan schema stays at v1. When comparing older reports with new accounting notes, allocation and duplicate-group deltas are withheld. No physical-space savings or safe deletions are promised.
+### Choose an interface
 
-### Install
+- Download the desktop EXE, DMG, DEB or RPM for your platform.
+- Install the standalone CLI/TUI with the curl-based installer in the README. No desktop dependencies or manual CLI package installation are needed.
 
-Choose the asset matching your operating system and CPU architecture. Installers install the command-line executable, not models. They do not scan your home directory or alter model caches.
-
-- Debian/Ubuntu (x86-64): `sudo apt install ./filename.deb`.
-- Fedora (x86-64): `sudo dnf install ./filename.rpm`. Other distributions require compatible runtime libraries.
-- macOS (Apple Silicon or Intel): open the matching disk image and run the included installer package.
-- Windows (x86-64): run the MSI installer, then open a new terminal.
-
-After installation, run `modelcache-lens --version`, `modelcache-lens compare --help`, and `modelcache-lens demo --tui`. The demo uses temporary synthetic fixtures and does not download models.
-
-The installers are not vendor-signed or notarized. Windows and macOS may present security warnings. Do not disable OS protections; build from source if installation is blocked. SHA-256 checksums verify integrity, not publisher identity.
-
-Publication requires all package build and install smoke jobs to succeed, including the installed-binary report comparison and Windows hardlink checks.
+Verify SHA256SUMS for integrity. The desktop app is unsigned or ad-hoc signed, not notarized. Linux requires compatible graphics drivers and a desktop portal. Neither installer scans or modifies existing model caches.

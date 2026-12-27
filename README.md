@@ -1,9 +1,25 @@
 # ModelCache Lens
 
-ModelCache Lens is a read-only Rust CLI and Ratatui TUI inspector for local AI model caches.
-It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying files.
+ModelCache Lens is a read-only Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches.
+It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying cache files. Explicit desktop report exports create a new JSON file outside selected caches.
+
+### Desktop preview
+
+![Native GPUI desktop demo using synthetic fixtures](docs/desktop-demo.gif)
+
+### Terminal preview (CLI/TUI)
 
 ![Interactive demo using synthetic fixtures](docs/demo.gif)
+
+## Choose your interface
+
+| Interface | Best for | Launch |
+| --- | --- | --- |
+| Desktop | Folder selection, visual inventory, duplicate groups and saved comparisons | Open ModelCache Lens, or `modelcache-lens-gui` |
+| TUI | Keyboard-driven dashboard in a terminal | `modelcache-lens demo --tui` |
+| CLI | Scripting, JSON reports, CI and automation | `modelcache-lens scan --help` |
+
+The desktop is a native Rust application built with [GPUI Kit](https://github.com/longbridge/gpui-kit), not a browser or WebView. It uses the same read-only scanner and report schema as the CLI/TUI. The optional `desktop` feature keeps terminal-only builds lightweight.
 
 ## Features
 
@@ -21,6 +37,7 @@ It inspects explicitly supplied cache directories without scanning home director
   - Hashes only same-size candidate files using streaming 64 KiB reads.
   - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
   - Never claims reclaimable disk savings and never deletes or modifies files.
+- **Desktop dashboard**: Explicit provider/folder selection, responsive background scans, quick/exact modes, light/dark themes, per-root metrics, searchable largest files, duplicate groups, references, issues and offline comparisons. Copy JSON or create a new report outside selected cache directories.
 - **Quick inventory**: Inspect metadata and bounded manifests without hashing model files; browse largest files, filter by size, or use strict exit status for automation.
 - **Offline report comparison**: Compare two saved JSON scans to inspect recorded size, count and duplicate-group changes without touching cache paths.
 - **Cache reference tracking**:
@@ -34,23 +51,38 @@ It inspects explicitly supplied cache directories without scanning home director
 
 ## Install a release
 
-Download the appropriate package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases).
-**Feature availability:** The original v0.2.0 installers do not include offline report comparison or Windows file identity/allocation measurements. Use v0.3.0 or later when available, or build the current source with the instructions below. Check `modelcache-lens --version` and `modelcache-lens compare --help` before comparing reports.
+### Desktop app
 
-Each release includes SHA-256 checksums. The installers are unsigned; follow your operating system's security policies and build from source if installation is blocked.
+Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). The desktop first becomes available in v0.4.0; v0.3.0 only includes CLI/TUI.
 
-| Platform | Package | Install |
-| --- | --- | --- |
-| Debian / Ubuntu, x86-64 | .deb | sudo apt install ./filename.deb |
-| Fedora, x86-64 | .rpm | sudo dnf install ./filename.rpm |
-| macOS, Apple Silicon or Intel | .dmg | Open the matching disk image and its installer package |
-| Windows, x86-64 | .msi | Run the installer and open a new terminal |
+| Platform | Desktop download |
+| --- | --- |
+| Debian / Ubuntu, x86-64 | `modelcache-lens-desktop_*.deb` |
+| Fedora, x86-64 | `modelcache-lens-desktop-*.rpm` |
+| macOS Apple Silicon / Intel | Desktop `.dmg` (drag the app into Applications) |
+| Windows x86-64 | Desktop `.exe` (portable) |
 
-Run **modelcache-lens --version** and **modelcache-lens demo --tui** after installation.
-The packages install the CLI, not models, and do not change existing cache directories.
-On Linux uninstall with your package manager; on Windows use Installed Apps.
-On macOS the installer places the command in /usr/local/bin; follow the disk image's uninstall instructions.
-See the release notes for exact platform coverage.
+Linux requires a graphical session, compatible Vulkan graphics drivers and a working XDG desktop portal. Software Vulkan may also work. Install the DEB/RPM using your package manager. Desktop packages are unsigned or ad-hoc signed, not notarized; use your platform's security policy. Each release includes SHA-256 checksums for integrity.
+
+### CLI / TUI
+
+Install only the terminal binary (no desktop dependencies, no sudo). Review the installer before running it. The script fetches the platform binary and validates its SHA-256 checksum and version.
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.sh -o install-modelcache-lens.sh
+sh install-modelcache-lens.sh
+```
+
+Windows PowerShell:
+
+```powershell
+curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.ps1 -o install-modelcache-lens.ps1
+.\install-modelcache-lens.ps1
+```
+
+The v0.4.0 URLs become available once that release is published. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
 
 ## Install from source
 
@@ -61,7 +93,25 @@ cargo install --locked --path .
 modelcache-lens demo --tui
 ```
 
-No model downloads or GPU are required for the demo.
+For the optional native desktop build:
+
+```bash
+cargo install --locked --path . --features desktop --bin modelcache-lens-gui
+modelcache-lens-gui
+# Optional, synthetic data only:
+modelcache-lens-gui --demo
+```
+
+No model downloads or GPU compute are required for the demo. A graphical session and compatible graphics drivers are required for the GUI. On Linux, install libxcb, libxkbcommon, libxkbcommon-x11 and fontconfig development packages before building.
+
+### Desktop workflow
+
+1. Open the app and choose the cache provider and folder. Add more explicit roots as needed.
+2. Use **Quick inventory** to inspect metadata, or select **Exact duplicates (SHA-256)** for duplicate detection; large model files can take time.
+3. Review root summaries, largest files, duplicate groups, references and issues. The interface distinguishes unmeasured allocation from zero and unchecked duplicates from no duplicates.
+4. Save or copy the JSON only when needed. Saved reports include local paths. Report export refuses existing files and destinations within selected cache roots; comparisons read only the two selected report files and do not reopen cache paths.
+
+The desktop does not automatically locate caches, delete models or recommend safe deletions. Try the synthetic demo without choosing any real folder.
 
 ## Usage
 

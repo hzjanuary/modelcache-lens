@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ModelCache Lens
+Comment=Read-only local AI model cache inspector
+Exec=modelcache-lens-gui
+Icon=modelcache-lens
+Terminal=false
+Categories=Utility;System;
+Keywords=AI;Models;Cache;Storage;Ollama;Hugging Face;
