@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'packaging/**'
+      - 'scripts/**'
       - '.github/workflows/packages.yml'
   push:
     branches: [main]
@@ -17,6 +18,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'packaging/**'
+      - 'scripts/**'
       - '.github/workflows/packages.yml'
   workflow_dispatch:
     inputs:
@@ -45,7 +47,7 @@ jobs:
           - platform: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,6 +55,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Linux GPUI build and runtime dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev mesa-vulkan-drivers libvulkan1
       - name: Validate source
         run: |
           cargo fmt --all -- --check
@@ -89,8 +94,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends "./dist/modelcache-lens-desktop_${VERSION}_amd64.deb"
           test -f /usr/share/applications/modelcache-lens.desktop
           modelcache-lens-gui --smoke-test
-          LIBGL_ALWAYS_SOFTWARE=1 timeout 45s xvfb-run -a modelcache-lens-gui --ui-smoke-test
-          LIBGL_ALWAYS_SOFTWARE=1 timeout 90s xvfb-run -a -s "-screen 0 1280x960x24" bash packaging/record-desktop-demo.sh /usr/bin/modelcache-lens-gui media/desktop-demo.gif
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          WGPU_BACKEND=vulkan timeout 45s xvfb-run -a modelcache-lens-gui --ui-smoke-test
+          WGPU_BACKEND=vulkan timeout 90s xvfb-run -a -s "-screen 0 1280x960x24" bash packaging/record-desktop-demo.sh /usr/bin/modelcache-lens-gui media/desktop-demo.gif
           sudo apt-get remove -y modelcache-lens-desktop
           test ! -e /usr/bin/modelcache-lens-gui
           test ! -e /usr/share/applications/modelcache-lens.desktop
@@ -135,6 +142,23 @@ jobs:
           $p = Start-Process -FilePath $gui -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw 'Desktop synthetic smoke test failed' }
           Copy-Item $gui "dist/modelcache-lens-desktop-$env:VERSION-windows-x86_64.exe"
+      - name: Stage CLI binary for curl installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            windows-*) asset="modelcache-lens-cli-$VERSION-${{ matrix.platform }}.exe"; cp target/release/modelcache-lens.exe "dist/$asset" ;;
+            *) asset="modelcache-lens-cli-$VERSION-${{ matrix.platform }}"; cp target/release/modelcache-lens "dist/$asset" ;;
+          esac
+          test -s "dist/$asset"
+      - name: Test CLI curl installer with native payload
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash packaging/test-install.sh scripts/install.sh target/release/modelcache-lens
+      - name: Test Windows CLI curl installer with native payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/test-install.ps1 -Installer scripts/install.ps1 -Binary target/release/modelcache-lens.exe
       - name: Retain real desktop demo
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
@@ -183,9 +207,11 @@ jobs:
           test "$(find . -maxdepth 1 -name '*.rpm' | wc -l)" -eq 2
           test "$(find . -maxdepth 1 -name '*.dmg' | wc -l)" -eq 4
           test "$(find . -maxdepth 1 -name '*.msi' | wc -l)" -eq 1
-          test "$(find . -maxdepth 1 -name '*.exe' | wc -l)" -eq 1
+          test "$(find . -maxdepth 1 -name '*.exe' | wc -l)" -eq 2
           find . -maxdepth 1 -type f -printf '%f\n' | sort
-          sha256sum -- *.deb *.rpm *.dmg *.msi *.exe > SHA256SUMS
+          test "$(find . -maxdepth 1 -name 'modelcache-lens-cli-*' | wc -l)" -eq 4
+          cp ../scripts/install.sh ../scripts/install.ps1 .
+          sha256sum -- modelcache-lens-desktop-* modelcache-lens-desktop_* modelcache-lens-cli-* install.sh install.ps1 > SHA256SUMS
           sha256sum --check SHA256SUMS
           cd ..
           # Never replace an existing tag, draft or release.
@@ -199,6 +225,6 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "ModelCache Lens $version" --notes-file packaging/release-notes.md --draft \
-            release-assets/*.deb release-assets/*.rpm release-assets/*.dmg release-assets/*.msi release-assets/*.exe release-assets/SHA256SUMS
+            release-assets/modelcache-lens-desktop-* release-assets/modelcache-lens-desktop_* release-assets/modelcache-lens-cli-* release-assets/install.sh release-assets/install.ps1 release-assets/SHA256SUMS
           gh release edit "$tag" --draft=false
           gh release view "$tag" --json tagName,isDraft,url,assets

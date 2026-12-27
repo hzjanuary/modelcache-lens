@@ -1,159 +1,27 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-
 use clap::Parser;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use gpui_kit::assets::{AllAssets, IconName};
+use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants},
+    input::{Input, InputState},
+    progress::Progress,
+    sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem},
+    tag::Tag,
+    ActiveTheme, StyledExt, Theme, ThemeMode,
 };
-use std::time::Duration;
-
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 use modelcache_lens::{
     compare_reports, create_demo_fixture, format_bytes, load_scan_report, render_json_report,
     render_text_comparison, sanitize_for_terminal, scan_roots_with_duplicates, RootKind, RootSpec,
     ScanReport,
 };
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-// Semantic palette inspired by Zed/GPUI's understated desktop workspace shell.
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: Color32,
-    sidebar: Color32,
-    card: Color32,
-    border: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    selected: Color32,
-    good: Color32,
-    input: Color32,
-}
-fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-impl Palette {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                bg: rgb(16, 19, 25),
-                sidebar: rgb(22, 26, 34),
-                card: rgb(25, 30, 39),
-                border: rgb(46, 54, 67),
-                text: rgb(231, 235, 243),
-                muted: rgb(151, 164, 182),
-                accent: rgb(126, 168, 255),
-                selected: rgb(41, 57, 84),
-                good: rgb(93, 205, 170),
-                input: rgb(13, 17, 23),
-            }
-        } else {
-            Self {
-                bg: rgb(244, 246, 249),
-                sidebar: rgb(235, 239, 244),
-                card: Color32::WHITE,
-                border: rgb(216, 223, 232),
-                text: rgb(32, 43, 61),
-                muted: rgb(88, 104, 127),
-                accent: rgb(40, 92, 195),
-                selected: rgb(219, 232, 251),
-                good: rgb(25, 131, 96),
-                input: rgb(251, 252, 254),
-            }
-        }
-    }
-    fn from_ui(ui: &Ui) -> Self {
-        Self::new(ui.visuals().dark_mode)
-    }
-}
-fn theme(ctx: &egui::Context, dark: bool) {
-    let p = Palette::new(dark);
-    let mut style = egui::Style {
-        visuals: if dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        },
-        ..Default::default()
-    };
-    let v = &mut style.visuals;
-    v.panel_fill = p.bg;
-    v.window_fill = p.card;
-    v.window_stroke = Stroke::new(1.0, p.border);
-    v.extreme_bg_color = p.input;
-    v.text_edit_bg_color = Some(p.input);
-    v.override_text_color = Some(p.text);
-    v.weak_text_color = Some(p.muted);
-    v.selection.bg_fill = p.selected;
-    v.selection.stroke = Stroke::new(1.0, p.accent);
-    v.hyperlink_color = p.accent;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    for (widget, fill) in [
-        (&mut v.widgets.inactive, p.card),
-        (&mut v.widgets.hovered, p.selected),
-        (&mut v.widgets.active, p.selected),
-        (&mut v.widgets.open, p.card),
-    ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0, p.border);
-        widget.fg_stroke = Stroke::new(1.0, p.text);
-        widget.corner_radius = CornerRadius::same(6);
-        widget.expansion = 0.0;
-    }
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.interact_size = Vec2::new(42.0, 30.0);
-    style.spacing.window_margin = Margin::same(12);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    ctx.set_global_style(style);
-}
-fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let p = Palette::from_ui(ui);
-    let w = (ui.available_width() - 30.0).max(1.0);
-    Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(10)
-        .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_min_width(w);
-            add(ui)
-        })
-        .inner
-}
-fn title(ui: &mut Ui, label: &str, size: f32) {
-    ui.label(RichText::new(label).size(size).strong());
-}
-fn subdued(ui: &mut Ui, label: impl Into<String>) {
-    let p = Palette::from_ui(ui);
-    ui.label(RichText::new(label.into()).color(p.muted).size(13.0));
-}
-fn primary(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
-    let p = Palette::from_ui(ui);
-    let fg = if ui.visuals().dark_mode {
-        rgb(13, 23, 45)
-    } else {
-        Color32::WHITE
-    };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(label).strong().color(fg))
-            .fill(p.accent)
-            .stroke(Stroke::NONE)
-            .corner_radius(7),
-    )
-}
 const PAGE_SIZE: usize = 50;
 const KINDS: [RootKind; 4] = [
     RootKind::Ollama,
@@ -303,278 +171,671 @@ enum Page {
     Sources,
     Compare,
 }
-
+impl Page {
+    const ALL: [Page; 7] = [
+        Self::Overview,
+        Self::Files,
+        Self::Duplicates,
+        Self::References,
+        Self::Issues,
+        Self::Sources,
+        Self::Compare,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Files => "Largest files",
+            Self::Duplicates => "Duplicates",
+            Self::References => "References",
+            Self::Issues => "Issues",
+            Self::Sources => "Scan sources",
+            Self::Compare => "Compare reports",
+        }
+    }
+    fn icon(self) -> IconName {
+        match self {
+            Self::Overview => IconName::LayoutDashboard,
+            Self::Files => IconName::Files,
+            Self::Duplicates => IconName::Copy,
+            Self::References => IconName::Link,
+            Self::Issues => IconName::TriangleAlert,
+            Self::Sources => IconName::Folder,
+            Self::Compare => IconName::Files,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Pick {
+    Root(usize),
+    Before,
+    After,
+}
 struct Desktop {
-    inputs: Vec<RootInput>,
-    quick: bool,
-    job: Option<Receiver<Result<ResultView, String>>>,
+    page: Page,
     result: Option<ResultView>,
     error: Option<String>,
     notice: Option<String>,
-    page: Page,
-    query: String,
-    offset: usize,
+    inputs: Vec<RootInput>,
+    quick: bool,
+    pending: bool,
     compare_before: Option<PathBuf>,
     compare_after: Option<PathBuf>,
-    smoke: Option<Arc<AtomicBool>>,
+    query: Entity<InputState>,
+    offset: usize,
     demo_capture: bool,
+    ui_smoke: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
-
-impl Default for Desktop {
-    fn default() -> Self {
+impl Desktop {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search file or provider"));
+        cx.observe(&query, |this, _, cx| {
+            this.offset = 0;
+            cx.notify();
+        })
+        .detach();
         Self {
+            page: Page::Overview,
+            result: None,
+            error: None,
+            notice: None,
             inputs: vec![RootInput {
                 kind: RootKind::Ollama,
                 path: PathBuf::new(),
             }],
             quick: true,
-            job: None,
-            result: None,
-            error: None,
-            notice: None,
-            page: Page::Overview,
-            query: String::new(),
-            offset: 0,
+            pending: false,
             compare_before: None,
             compare_after: None,
-            smoke: None,
+            query,
+            offset: 0,
             demo_capture: false,
+            ui_smoke: None,
         }
     }
-}
-
-impl Desktop {
-    fn start(&mut self, work: Work) {
-        if self.job.is_some() {
+    fn start(&mut self, work: Work, cx: &mut Context<Self>) {
+        if self.pending {
             return;
         }
-        let (sender, receiver) = mpsc::channel();
-        self.job = Some(receiver);
+        let comparison = matches!(work, Work::Compare { .. });
+        self.pending = true;
         self.error = None;
         self.notice = None;
         self.result = None;
-        self.page = Page::Overview;
+        self.page = if comparison {
+            Page::Compare
+        } else {
+            Page::Overview
+        };
         self.offset = 0;
-        self.query.clear();
-        std::thread::spawn(move || {
-            let _ = sender.send(execute(work));
-        });
+        let task = cx.background_executor().spawn(async move { execute(work) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                match result {
+                    Ok(result) => this.result = Some(result),
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
-
-    fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(receiver) = &self.job {
-            match receiver.try_recv() {
-                Ok(Ok(result)) => {
-                    self.result = Some(result);
-                    self.job = None;
-                }
-                Ok(Err(error)) => {
-                    self.error = Some(error);
-                    self.job = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.error = Some("The background operation stopped unexpectedly.".into());
-                    self.job = None;
-                }
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-            }
+    fn pick_path(&mut self, target: Pick, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
         }
-    }
-
-    fn setup(&mut self, ui: &mut Ui) {
-        title(ui, "Cache locations", 18.0);
-        subdued(
-            ui,
-            "Choose only the folders you want to inspect. Nothing is scanned automatically.",
-        );
-        ui.add_space(6.0);
-        let busy = self.job.is_some();
-        ui.add_enabled_ui(!busy, |ui| {
-            let mut remove = None;
-            for (index, input) in self.inputs.iter_mut().enumerate() {
-                card(ui, |ui| {
-                    ui.push_id(index, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            egui::ComboBox::from_id_salt("provider")
-                                .selected_text(kind_name(input.kind))
-                                .width(125.0)
-                                .show_ui(ui, |ui| {
-                                    for kind in KINDS {
-                                        ui.selectable_value(&mut input.kind, kind, kind_name(kind));
-                                    }
-                                });
-                            if ui.button("Choose folder").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Choose explicit cache root")
-                                    .pick_folder()
-                                {
-                                    input.path = path;
-                                }
-                            }
-                            if ui.button("Remove").clicked() {
-                                remove = Some(index);
-                            }
-                            ui.label(if input.path.as_os_str().is_empty() {
-                                "No folder selected".to_owned()
-                            } else {
-                                display_path(&input.path)
-                            });
-                        });
-                    });
-                });
-            }
-            if let Some(index) = remove {
-                self.inputs.remove(index);
-            }
-            if ui.button("+ Add cache folder").clicked() {
-                self.inputs.push(RootInput {
-                    kind: RootKind::Hf,
-                    path: PathBuf::new(),
-                });
-            }
-            ui.add_space(8.0);
-            title(ui, "Scan method", 18.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.quick, true, "Quick inventory");
-                ui.selectable_value(&mut self.quick, false, "Exact duplicates (SHA-256)");
-            });
-            ui.small(if self.quick {
-                "Fast metadata and references only; duplicate detection is not performed."
-            } else {
-                "Hashes same-size files. Large models may take time; the window remains responsive."
-            });
-            let ready = !self.inputs.is_empty()
-                && self.inputs.iter().all(|i| !i.path.as_os_str().is_empty());
-            ui.horizontal(|ui| {
-                if primary(ui, "Start scan", ready).clicked() {
-                    self.start(Work::Scan {
-                        roots: root_specs(&self.inputs),
-                        quick: self.quick,
-                    });
-                }
-                if ui.button("Try synthetic demo").clicked() {
-                    self.start(Work::Demo { quick: false });
-                }
-            });
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !matches!(target, Pick::Root(_)),
+            directories: matches!(target, Pick::Root(_)),
+            multiple: false,
+            prompt: Some("Select explicit local path".into()),
         });
-    }
-
-    fn compare_setup(&mut self, ui: &mut Ui) {
-        let busy = self.job.is_some();
-        ui.add_enabled_ui(!busy, |ui| {
-            card(ui, |ui| {
-                title(ui, "Saved scan reports", 18.0);
-                subdued(ui, "Select two JSON reports exported by ModelCache Lens.");
-                for (label, target) in [
-                    ("Before", &mut self.compare_before),
-                    ("After", &mut self.compare_after),
-                ] {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(format!("Choose {label}")).clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("JSON", &["json"])
-                                .pick_file()
-                            {
-                                *target = Some(path);
+        self.pending = true;
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                match response {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            match target {
+                                Pick::Root(i) => {
+                                    if let Some(root) = this.inputs.get_mut(i) {
+                                        root.path = path;
+                                    }
+                                }
+                                Pick::Before => this.compare_before = Some(path),
+                                Pick::After => this.compare_after = Some(path),
                             }
                         }
-                        ui.label(
-                            target
-                                .as_deref()
-                                .map(display_path)
-                                .unwrap_or_else(|| "Not selected".into()),
-                        );
-                    });
-                }
-                if let (Some(before), Some(after)) = (&self.compare_before, &self.compare_after) {
-                    if ui.button("Compare recorded measurements").clicked() {
-                        self.start(Work::Compare {
-                            before: before.clone(),
-                            after: after.clone(),
-                        });
-                        self.page = Page::Compare;
                     }
+                    Ok(Ok(None)) => {}
+                    _ => this.error = Some("Could not open file picker.".into()),
                 }
+                cx.notify();
             });
-        });
+        })
+        .detach();
+        cx.notify();
     }
-
-    fn results(&mut self, ui: &mut Ui) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        let inv = match result {
-            ResultView::Comparison(text) => {
-                ui.heading("Offline comparison");
-                ui.label("Only explicitly selected JSON files were read.");
-                if ui.button("Copy comparison").clicked() {
-                    ui.ctx().copy_text(text.clone());
+    fn copy_json(&mut self, cx: &mut Context<Self>) {
+        if let Some(ResultView::Inventory(inv)) = &self.result {
+            match render_json_report(&inv.report) {
+                Ok(json) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(json));
+                    self.notice =
+                        Some("Copied JSON. Report may contain private local paths.".into());
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(600.0)
-                    .show(ui, |ui| {
-                        ui.monospace(text);
-                    });
-                return;
+                Err(e) => self.error = Some(e.to_string()),
             }
-            ResultView::Inventory(inv) => inv,
-        };
-        let r = &inv.report;
-        let s = &r.summary;
-        let p = Palette::from_ui(ui);
-        ui.horizontal_wrapped(|ui| {
-            if inv.demo {
-                ui.label(
-                    RichText::new("SYNTHETIC DEMO")
-                        .color(p.accent)
-                        .size(12.0)
-                        .strong(),
+        }
+        cx.notify();
+    }
+    fn save_json(&mut self, cx: &mut Context<Self>) {
+        if self.pending || !matches!(self.result, Some(ResultView::Inventory(_))) {
+            return;
+        }
+        // Use a neutral existing directory, never an automatically selected cache.
+        let dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let receiver = cx.prompt_for_new_path(&dir, Some("modelcache-report.json"));
+        self.pending = true;
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                match response {
+                    Ok(Ok(Some(path))) => {
+                        if let Some(ResultView::Inventory(inv)) = &this.result {
+                            match export_json(&path, inv, &this.inputs) {
+                                Ok(()) => {
+                                    this.notice = Some(format!(
+                                        "Saved {} (contains local paths).",
+                                        display_path(&path)
+                                    ))
+                                }
+                                Err(e) => this.error = Some(e),
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => this.error = Some("Could not open save dialog.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.offset = 0;
+        }
+    }
+    fn pagination(&self, count: usize, cx: &mut Context<Self>) -> Div {
+        let start = self.offset.min(count);
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                Button::new("previous")
+                    .outline()
+                    .label("Previous")
+                    .disabled(start == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.offset = this.offset.saturating_sub(PAGE_SIZE);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{}–{} of {}",
+                        if count == 0 { 0 } else { start + 1 },
+                        (start + PAGE_SIZE).min(count),
+                        count
+                    )),
+            )
+            .child(
+                Button::new("next")
+                    .outline()
+                    .label("Next")
+                    .disabled(start + PAGE_SIZE >= count)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.offset += PAGE_SIZE;
+                        cx.notify();
+                    })),
+            )
+    }
+    fn sources(&self, cx: &mut Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col().gap_3().child(
+            "Choose only the folders you want to inspect. Nothing is scanned automatically.",
+        );
+        for (index, input) in self.inputs.iter().enumerate() {
+            let mut buttons = div().flex().flex_wrap().gap_2();
+            for (k, kind) in KINDS.into_iter().enumerate() {
+                buttons = buttons.child(
+                    Button::new(("provider", index * 4 + k))
+                        .outline()
+                        .selected(input.kind == kind)
+                        .label(kind_name(kind))
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inputs[index].kind = kind;
+                            cx.notify();
+                        })),
                 );
             }
-            let mode = if s.duplicate_detection_performed {
-                "Exact duplicate scan"
-            } else {
-                "Quick inventory"
-            };
-            subdued(ui, mode);
-            subdued(
-                ui,
-                format!("{} / {} sources readable", s.ok_root_count, s.root_count),
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .child(buttons)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if input.path.as_os_str().is_empty() {
+                                "No folder selected".into()
+                            } else {
+                                display_path(&input.path)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("folder", index))
+                                    .outline()
+                                    .icon(IconName::Folder)
+                                    .label("Choose folder")
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_path(Pick::Root(index), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("remove", index))
+                                    .outline()
+                                    .label("Remove")
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.inputs.remove(index);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             );
-            ui.label(RichText::new(format!("{} issues", s.error_count)).color(
-                if s.error_count == 0 {
-                    p.good
+        }
+        let ready =
+            !self.inputs.is_empty() && self.inputs.iter().all(|r| !r.path.as_os_str().is_empty());
+        rows.child(
+            Button::new("add-root")
+                .outline()
+                .label("+ Add cache folder")
+                .disabled(self.pending)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inputs.push(RootInput {
+                        kind: RootKind::Hf,
+                        path: PathBuf::new(),
+                    });
+                    cx.notify();
+                })),
+        )
+        .child(div().text_lg().font_semibold().child("Scan method"))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("quick")
+                        .outline()
+                        .selected(self.quick)
+                        .label("Quick inventory")
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quick = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("exact")
+                        .outline()
+                        .selected(!self.quick)
+                        .label("Exact duplicates (SHA-256)")
+                        .disabled(self.pending)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quick = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(if self.quick {
+                    "Fast metadata and references only; duplicates are not checked."
                 } else {
-                    ui.visuals().warn_fg_color
-                },
-            ));
-        });
-        if inv.demo {
-            subdued(ui, "Temporary fixtures, not your cache.");
+                    "Hashes same-size files in the background. Large models may take time."
+                }),
+        )
+        .child(
+            Button::new("start-scan")
+                .primary()
+                .label("Start scan")
+                .disabled(!ready || self.pending)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start(
+                        Work::Scan {
+                            roots: root_specs(&this.inputs),
+                            quick: this.quick,
+                        },
+                        cx,
+                    )
+                })),
+        )
+    }
+    fn comparison(&self, cx: &mut Context<Self>) -> Div {
+        let mut content=div().flex().flex_col().gap_3().child("Select two reports exported by ModelCache Lens. Only selected JSON files will be read.");
+        for (label, target, path) in [
+            ("Before", Pick::Before, &self.compare_before),
+            ("After", Pick::After, &self.compare_after),
+        ] {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .child(
+                        Button::new(label)
+                            .outline()
+                            .label(format!("Choose {label}"))
+                            .disabled(self.pending)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.pick_path(target, cx)),
+                            ),
+                    )
+                    .child(
+                        path.as_deref()
+                            .map(display_path)
+                            .unwrap_or_else(|| "Not selected".into()),
+                    ),
+            );
         }
-        ui.add_space(4.0);
-        if self.demo_capture && inv.demo {
-            println!("DEMO_ACTIVE {:?}", self.page);
+        content = content.child(
+            Button::new("compare")
+                .primary()
+                .label("Compare recorded measurements")
+                .disabled(
+                    self.pending || self.compare_before.is_none() || self.compare_after.is_none(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let (Some(before), Some(after)) = (&this.compare_before, &this.compare_after)
+                    {
+                        this.start(
+                            Work::Compare {
+                                before: before.clone(),
+                                after: after.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                })),
+        );
+        if let Some(ResultView::Comparison(text)) = &self.result {
+            content = content
+                .child(
+                    Button::new("copy-comparison")
+                        .outline()
+                        .label("Copy comparison")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ResultView::Comparison(t)) = &this.result {
+                                cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_sm()
+                        .child(sanitize_for_terminal(text)),
+                );
         }
-        match self.page {
-            Page::Overview => {
-                let stats = [
-                    (
+        content
+    }
+    fn provider(kind: RootKind) -> &'static str {
+        match kind {
+            RootKind::Hf => "Hugging Face",
+            RootKind::Ollama => "Ollama",
+            RootKind::LmStudio => "LM Studio",
+            RootKind::LlamaCpp => "llama.cpp",
+        }
+    }
+    fn metric(name: &str, value: String, detail: &str, cx: &App) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .flex_1()
+            .min_w(px(150.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(name.to_owned()),
+            )
+            .child(div().text_2xl().font_semibold().child(value))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail.to_owned()),
+            )
+    }
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut menu = SidebarMenu::new();
+        for page in Page::ALL {
+            menu = menu.child(
+                SidebarMenuItem::new(page.name())
+                    .id(page.name())
+                    .icon(page.icon())
+                    .active(self.page == page)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate(page);
+                        cx.notify();
+                    })),
+            );
+        }
+        Sidebar::new("modelcache-sidebar")
+            .w(px(240.))
+            .header(
+                div()
+                    .p_4()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .rounded_lg()
+                            .bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .font_semibold()
+                            .child("M"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().font_semibold().child("ModelCache Lens"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Desktop"),
+                            ),
+                    ),
+            )
+            .child(SidebarGroup::new("Workspace").child(menu))
+            .footer(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3()
+                    .child(Tag::success().outline().child("Read-only"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Local only · no telemetry"),
+                    )
+                    .child(
+                        Button::new("theme")
+                            .outline()
+                            .icon(IconName::Sun)
+                            .label("Change theme")
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                let mode = if cx.theme().is_dark() {
+                                    ThemeMode::Light
+                                } else {
+                                    ThemeMode::Dark
+                                };
+                                Theme::change(mode, Some(window), cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+    fn overview(&self, inv: &Inventory, cx: &App) -> Div {
+        let r = &inv.report;
+        let s = &r.summary;
+        let mut rows = div().flex().flex_col().gap_3();
+        let total = s.total_entry_logical_bytes.max(1) as f64;
+        for root in &r.roots {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(IconName::HardDrive)
+                                    .child(div().font_medium().child(Self::provider(root.kind))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(if root.status.as_str() == "ok" {
+                                        Tag::success().outline().child("ok")
+                                    } else {
+                                        Tag::secondary().outline().child(root.status.as_str())
+                                    })
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .child(format_bytes(root.total_entry_logical_bytes)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if inv.demo {
+                                format!("Synthetic {} fixture", Self::provider(root.kind))
+                            } else {
+                                sanitize_for_terminal(
+                                    root.canonical_path.as_deref().unwrap_or(&root.input_path),
+                                )
+                            })
+                            .child(format!(
+                                "{} {}",
+                                root.regular_file_count,
+                                if root.regular_file_count == 1 {
+                                    "file"
+                                } else {
+                                    "files"
+                                }
+                            )),
+                    )
+                    .child(
+                        Progress::new(("root", root.root_index))
+                            .value((100.0 * root.total_entry_logical_bytes as f64 / total) as f32)
+                            .color(cx.theme().primary)
+                            .accessibility_label(Self::provider(root.kind)),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(Self::metric(
                         "Logical storage",
                         format_bytes(s.total_entry_logical_bytes),
-                        "All indexed file entries",
-                    ),
-                    (
+                        "All file entries",
+                        cx,
+                    ))
+                    .child(Self::metric(
                         "Allocated space",
-                        allocated(s.measured_allocated_bytes),
-                        "Measured on disk; not reclaimable",
-                    ),
-                    (
+                        s.measured_allocated_bytes
+                            .map(format_bytes)
+                            .unwrap_or("Unavailable".into()),
+                        "Not an estimate of space you can free",
+                        cx,
+                    ))
+                    .child(Self::metric(
                         "Files",
                         s.regular_file_count.to_string(),
                         "Regular file entries",
-                    ),
-                    (
+                        cx,
+                    ))
+                    .child(Self::metric(
                         "Duplicate groups",
                         if s.duplicate_detection_performed {
                             s.duplicate_group_count.to_string()
@@ -582,514 +843,490 @@ impl Desktop {
                             "Not checked".into()
                         },
                         "Exact SHA-256 matches",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_lg().font_semibold().child("Storage by source"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                            "{} of {} sources readable · {} unknown file identities · {} issues",
+                            s.ok_root_count,
+                            s.root_count,
+                            s.unknown_identity_file_count,
+                            s.error_count
+                        )),
                     ),
-                ];
-                let columns = if ui.available_width() >= 780.0 { 4 } else { 2 };
-                for row in stats.chunks(columns) {
-                    ui.columns(columns, |cols| {
-                        for (i, (name, value, hint)) in row.iter().enumerate() {
-                            metric(&mut cols[i], name, value, hint);
-                        }
-                    });
-                }
-                ui.add_space(12.0);
-                title(ui, "Storage by source", 20.0);
-                subdued(
-                    ui,
-                    format!(
-                        "{} cache roots · {} unknown file identities",
-                        s.root_count, s.unknown_identity_file_count
-                    ),
-                );
-                let total = s.total_entry_logical_bytes.max(1) as f64;
-                card(ui, |ui| {
-                    for (index, root) in r.roots.iter().enumerate() {
-                        if index > 0 {
-                            ui.separator();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(kind_name(root.kind)).strong().size(15.0));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format_bytes(root.total_entry_logical_bytes))
-                                            .strong(),
-                                    );
-                                    subdued(ui, format!("{} files", root.regular_file_count));
-                                },
-                            );
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(root.status.as_str()).size(12.0).color(
-                                if root.status.as_str() == "ok" {
-                                    p.good
-                                } else {
-                                    ui.visuals().warn_fg_color
-                                },
-                            ));
-                            subdued(
-                                ui,
-                                sanitize_for_terminal(
-                                    root.canonical_path.as_deref().unwrap_or(&root.input_path),
-                                ),
-                            );
-                        });
-                        let fraction =
-                            (root.total_entry_logical_bytes as f64 / total).min(1.0) as f32;
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .fill(p.accent)
-                                .desired_width(ui.available_width())
-                                .desired_height(9.0),
-                        );
-                    }
-                });
-            }
+            )
+            .child(rows)
+    }
+    fn content(&self, inv: &Inventory, cx: &mut Context<Self>) -> Div {
+        let r = &inv.report;
+        match self.page {
+            Page::Overview => self.overview(inv, cx),
             Page::Files => {
-                ui.small("Sorted by logical size. Hardlinks and overlapping roots may repeat.");
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Search file or provider"),
-                    )
-                    .changed()
-                {
-                    self.offset = 0;
-                }
-                let query = self.query.to_lowercase();
-                let ids: Vec<_> = inv
+                let query = self.query.read(cx).value().to_lowercase();
+                let files = inv
                     .by_size
                     .iter()
-                    .copied()
-                    .filter(|&index| {
-                        let f = &r.files[index];
-                        query.is_empty()
-                            || f.rel_path.to_lowercase().contains(&query)
+                    .map(|&i| &r.files[i])
+                    .filter(|f| {
+                        f.rel_path.to_lowercase().contains(&query)
                             || kind_name(f.root_kind).to_lowercase().contains(&query)
                     })
-                    .collect();
-                page_controls(ui, &mut self.offset, ids.len());
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        subdued(ui, "MODEL FILE / PROVIDER");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            subdued(ui, "LOGICAL SIZE");
-                        });
-                    });
-                    for (row, &index) in ids.iter().skip(self.offset).take(PAGE_SIZE).enumerate() {
-                        if row > 0 {
-                            ui.separator();
-                        }
-                        let f = &r.files[index];
-                        ui.vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "[{}] {}",
-                                        f.root_index,
-                                        kind_name(f.root_kind)
-                                    ))
-                                    .strong(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format_bytes(f.logical_bytes))
-                                                .strong()
-                                                .color(p.accent),
-                                        );
-                                    },
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.small(format!(
-                                    "Allocation: {} | references: {}",
-                                    allocated(f.allocated_bytes),
-                                    f.referenced_by_count
-                                ));
-                            });
-                            ui.label(sanitize_for_terminal(&f.rel_path));
-                        });
-                    }
-                });
+                    .collect::<Vec<_>>();
+                let mut rows = div()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .px_4()
+                            .py_3()
+                            .bg(cx.theme().sidebar)
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("FILE / PROVIDER")
+                            .child("LOGICAL SIZE"),
+                    );
+                for f in files.iter().skip(self.offset).take(PAGE_SIZE) {
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_3()
+                            .p_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .child(sanitize_for_terminal(&f.rel_path)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "[{}] {} · Allocation: {} · References: {}",
+                                                f.root_index,
+                                                Self::provider(f.root_kind),
+                                                allocated(f.allocated_bytes),
+                                                f.referenced_by_count
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_medium()
+                                    .child(format_bytes(f.logical_bytes)),
+                            ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Input::new(&self.query))
+                    .child(self.pagination(files.len(), cx))
+                    .child(rows)
             }
             Page::Duplicates => {
-                ui.label(&s.upper_bound_note);
-                if !s.duplicate_detection_performed {
-                    ui.strong("Not checked. Select Exact duplicates and rescan.");
-                } else if r.duplicate_groups.is_empty() {
-                    ui.label("No exact duplicate groups reported.");
-                } else {
-                    ui.label(format!(
-                        "Known-object logical upper bound: {}",
-                        format_bytes(s.duplicated_known_logical_bytes_upper_bound)
-                    ));
-                    page_controls(ui, &mut self.offset, r.duplicate_groups.len());
-                    for group in r.duplicate_groups.iter().skip(self.offset).take(PAGE_SIZE) {
-                        card(ui, |ui| {
-                            ui.collapsing(
-                                format!(
-                                    "{} | {} entries | {} known objects",
-                                    format_bytes(group.logical_bytes),
-                                    group.entry_count,
-                                    group.distinct_known_objects
-                                ),
-                                |ui| {
-                                    ui.monospace(sanitize_for_terminal(&group.sha256));
-                                    ui.label(format!(
-                                        "Unknown identities: {}",
-                                        group.unknown_identity_entries
-                                    ));
-                                    for entry in &group.entries {
-                                        ui.label(format!(
-                                            "[{}] {}: {}",
-                                            entry.root_index,
-                                            kind_name(entry.root_kind),
-                                            sanitize_for_terminal(&entry.rel_path)
-                                        ));
-                                    }
-                                },
-                            );
-                        });
-                    }
+                let mut rows = div().flex().flex_col().gap_3().child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(sanitize_for_terminal(&r.summary.upper_bound_note)),
+                );
+                if !r.summary.duplicate_detection_performed {
+                    return rows.child("Duplicates not checked. Run exact duplicate scan.");
                 }
+                rows = rows
+                    .child(div().font_medium().child(format!(
+                        "Known-object logical upper bound: {}",
+                        format_bytes(r.summary.duplicated_known_logical_bytes_upper_bound)
+                    )))
+                    .child(self.pagination(r.duplicate_groups.len(), cx));
+                for group in r.duplicate_groups.iter().skip(self.offset).take(PAGE_SIZE) {
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded_lg()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Tag::secondary()
+                                            .child(format!("{} entries", group.entry_count)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .child(format_bytes(group.logical_bytes)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Known distinct objects: {} · Unknown identities: {} · SHA-256: {}",
+                                        group.distinct_known_objects, group.unknown_identity_entries, sanitize_for_terminal(&group.sha256)
+                                    )),
+                            )
+                            .children(group.entries.iter().map(|e| {
+                                div().text_sm().font_family("monospace").child(format!(
+                                    "[{}] {} / {}",
+                                    e.root_index, Self::provider(e.root_kind),
+                                    sanitize_for_terminal(&e.rel_path)
+                                ))
+                            })),
+                    );
+                }
+                rows
             }
             Page::References => {
-                let refs = &r.references;
-                ui.label(&refs.note);
-                card(ui, |ui| {
-                    title(ui, "Hugging Face", 17.0);
-                    ui.label(format!(
-                        "{} snapshot refs · {} blobs · {} unreferenced",
-                        refs.hf_snapshot_ref_count,
-                        refs.hf_blob_count,
-                        refs.hf_unreferenced_blob_count
-                    ));
-                });
-                card(ui, |ui| {
-                    title(ui, "Ollama", 17.0);
-                    ui.label(format!(
-                        "{} manifest refs · {} missing · {} unreferenced blobs",
-                        refs.ollama_manifest_ref_count,
-                        refs.ollama_missing_blob_ref_count,
-                        refs.ollama_unreferenced_blob_count
-                    ));
-                });
-                let total = r
-                    .hf_snapshot_refs
-                    .len()
-                    .saturating_add(r.ollama_manifest_refs.len());
-                page_controls(ui, &mut self.offset, total);
-                for index in self.offset..self.offset.saturating_add(PAGE_SIZE).min(total) {
-                    if let Some(reference) = r.hf_snapshot_refs.get(index) {
-                        ui.label(format!(
+                let total = r.hf_snapshot_refs.len() + r.ollama_manifest_refs.len();
+                let mut rows = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(sanitize_for_terminal(&r.references.note))
+                    .child(Self::metric(
+                        "Hugging Face",
+                        format!(
+                            "{} snapshot refs · {} blobs · {} unreferenced",
+                            r.references.hf_snapshot_ref_count,
+                            r.references.hf_blob_count,
+                            r.references.hf_unreferenced_blob_count
+                        ),
+                        "Recorded references",
+                        cx,
+                    ))
+                    .child(Self::metric(
+                        "Ollama",
+                        format!(
+                            "{} manifest refs · {} missing · {} unreferenced",
+                            r.references.ollama_manifest_ref_count,
+                            r.references.ollama_missing_blob_ref_count,
+                            r.references.ollama_unreferenced_blob_count
+                        ),
+                        "Recorded references",
+                        cx,
+                    ))
+                    .child(self.pagination(total, cx));
+                for i in self.offset..(self.offset + PAGE_SIZE).min(total) {
+                    let line = if let Some(x) = r.hf_snapshot_refs.get(i) {
+                        format!(
                             "[{}] {} → {}",
-                            reference.root_index,
-                            sanitize_for_terminal(&reference.snapshot_rel_path),
-                            sanitize_for_terminal(&reference.target_rel_path)
-                        ));
-                    } else if let Some(reference) =
-                        r.ollama_manifest_refs.get(index - r.hf_snapshot_refs.len())
-                    {
-                        ui.label(format!(
+                            x.root_index,
+                            sanitize_for_terminal(&x.snapshot_rel_path),
+                            sanitize_for_terminal(&x.target_rel_path)
+                        )
+                    } else {
+                        let x = &r.ollama_manifest_refs[i - r.hf_snapshot_refs.len()];
+                        format!(
                             "[{}] {} → {} ({})",
-                            reference.root_index,
-                            sanitize_for_terminal(&reference.manifest_rel_path),
-                            sanitize_for_terminal(&reference.expected_blob_rel_path),
-                            if reference.blob_present {
-                                "present"
-                            } else {
-                                "missing"
-                            }
-                        ));
-                    }
+                            x.root_index,
+                            sanitize_for_terminal(&x.manifest_rel_path),
+                            sanitize_for_terminal(&x.expected_blob_rel_path),
+                            if x.blob_present { "present" } else { "missing" }
+                        )
+                    };
+                    rows = rows.child(div().text_sm().child(line));
                 }
+                rows
             }
             Page::Issues => {
-                if r.errors.is_empty() {
-                    ui.label("No scan errors reported.");
-                } else {
-                    ui.label("Results may be partial; review these issues before comparing.");
+                let mut rows = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(format!("{} scan issues", r.errors.len()))
+                    .child(self.pagination(r.errors.len(), cx));
+                for e in r.errors.iter().skip(self.offset).take(PAGE_SIZE) {
+                    rows = rows.child(
+                        div()
+                            .p_3()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(format!("[{}] {}", e.root_index, e.kind.as_str()))
+                            .child(sanitize_for_terminal(&e.path))
+                            .child(sanitize_for_terminal(&e.message)),
+                    );
                 }
-                page_controls(ui, &mut self.offset, r.errors.len());
-                for error in r.errors.iter().skip(self.offset).take(PAGE_SIZE) {
-                    ui.group(|ui| {
-                        ui.strong(format!("[{}] {}", error.root_index, error.kind.as_str()));
-                        ui.label(sanitize_for_terminal(&error.path));
-                        ui.small(sanitize_for_terminal(&error.message));
-                    });
-                }
+                rows
             }
-            Page::Sources | Page::Compare => {}
+            Page::Sources | Page::Compare => div(),
         }
     }
-
-    fn navigate(&mut self, page: Page) {
-        if self.page != page {
-            self.page = page;
-            self.offset = 0;
+}
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.demo_capture && matches!(&self.result,Some(ResultView::Inventory(inv)) if inv.demo)
+        {
+            println!("DEMO_ACTIVE {:?} {}", self.page, window.scale_factor());
         }
-    }
-    fn sidebar(&mut self, ui: &mut Ui) {
-        let p = Palette::from_ui(ui);
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(33.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 8.0, p.accent);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "M",
-                egui::FontId::proportional(21.0),
-                if ui.visuals().dark_mode {
-                    rgb(13, 23, 45)
-                } else {
-                    Color32::WHITE
-                },
-            );
-            ui.vertical(|ui| {
-                title(ui, "ModelCache", 17.0);
-                subdued(ui, "LENS  /  DESKTOP");
-            });
-        });
-        ui.add_space(18.0);
-        subdued(ui, "WORKSPACE");
-        for (page, label) in [
-            (Page::Overview, "Overview"),
-            (Page::Files, "Largest files"),
-            (Page::Duplicates, "Duplicates"),
-            (Page::References, "References"),
-            (Page::Issues, "Issues"),
-        ] {
-            self.nav_row(ui, page, label);
-        }
-        ui.add_space(12.0);
-        subdued(ui, "TOOLS");
-        self.nav_row(ui, Page::Sources, "Scan sources");
-        self.nav_row(ui, Page::Compare, "Compare reports");
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            subdued(ui, "Local only · no telemetry");
-            ui.label(
-                RichText::new("●  Read-only workspace")
-                    .color(p.good)
-                    .size(13.0)
-                    .strong(),
-            );
-            if ui
-                .button(if ui.visuals().dark_mode {
-                    "Switch to light mode"
-                } else {
-                    "Switch to dark mode"
-                })
-                .clicked()
+        if let Some(smoke) = &self.ui_smoke {
+            if matches!(&self.result,Some(ResultView::Inventory(inv)) if inv.demo && inv.report.summary.root_count==4 && inv.report.summary.duplicate_group_count>0)
             {
-                theme(ui.ctx(), !ui.visuals().dark_mode);
+                let smoke = smoke.clone();
+                window.on_next_frame(move |_, cx| {
+                    smoke.store(true, std::sync::atomic::Ordering::Release);
+                    cx.quit();
+                });
             }
-            ui.separator();
-        });
-    }
-    fn nav_row(&mut self, ui: &mut Ui, page: Page, label: &str) {
-        let p = Palette::from_ui(ui);
-        let selected = self.page == page;
-        let fill = if selected {
-            p.selected
-        } else {
-            Color32::TRANSPARENT
-        };
-        let color = if selected { p.accent } else { p.text };
-        let width = ui.available_width();
-        let response = ui.add_sized(
-            [width, 34.0],
-            egui::Button::new(RichText::new(label).size(14.0).color(color))
-                .fill(fill)
-                .stroke(if selected {
-                    Stroke::new(1.0, p.accent.gamma_multiply(0.45))
-                } else {
-                    Stroke::NONE
-                })
-                .corner_radius(7),
-        );
-        if response.clicked() {
-            self.navigate(page);
         }
-        if self.demo_capture
-            && matches!(self.result,Some(ResultView::Inventory(ref inv)) if inv.demo)
-            && !matches!(page, Page::Sources | Page::Compare)
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_2xl().font_semibold().child(self.page.name()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Understand storage without modifying your models."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("new-scan")
+                            .primary()
+                            .label("New scan")
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Sources);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("load-demo")
+                            .outline()
+                            .icon(IconName::Database)
+                            .label("Try synthetic demo")
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start(Work::Demo { quick: false }, cx)
+                            })),
+                    ),
+            );
+        if matches!(self.result, Some(ResultView::Inventory(_)))
+            && !matches!(self.page, Page::Sources | Page::Compare)
         {
-            let center = response.rect.center() * ui.ctx().pixels_per_point();
-            println!(
-                "DEMO_TAB {page:?} {} {}",
-                center.x.round() as i32,
-                center.y.round() as i32
+            header = header.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-json")
+                            .outline()
+                            .label("Save JSON")
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_json(cx))),
+                    )
+                    .child(
+                        Button::new("copy-json")
+                            .outline()
+                            .label("Copy JSON")
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
+                    ),
             );
         }
-    }
-    fn toolbar(&mut self, ui: &mut Ui) {
-        let (name, description) = match self.page {
-            Page::Overview => (
-                "Storage overview",
-                "Understand what your local models are taking up.",
-            ),
-            Page::Files => ("Largest files", "Inspect file entries by logical size."),
-            Page::Duplicates => (
-                "Duplicate groups",
-                "Exact content matches across selected roots.",
-            ),
-            Page::References => (
-                "Cache references",
-                "Understand model and manifest relationships.",
-            ),
-            Page::Issues => (
-                "Scan issues",
-                "Review incomplete or unavailable measurements.",
-            ),
-            Page::Sources => ("Scan sources", "Configure your local cache inventory."),
-            Page::Compare => ("Compare reports", "Compare recorded scans offline."),
-        };
-        ui.horizontal_wrapped(|ui|{
-            ui.vertical(|ui|{ title(ui,name,28.0); subdued(ui,description); });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                if self.page!=Page::Sources && primary(ui,"New scan",self.job.is_none()).clicked(){self.navigate(Page::Sources);}
-                if let Some(ResultView::Inventory(inv))=self.result.as_ref() {
-                    if !matches!(self.page,Page::Sources|Page::Compare) {
-                        if ui.button("Save JSON…").clicked(){
-                            if let Some(path)=rfd::FileDialog::new().set_file_name("modelcache-report.json").add_filter("JSON",&["json"]).save_file(){
-                                match export_json(&path,inv,&self.inputs){
-                                    Ok(())=>self.notice=Some(format!("Saved {} (contains local paths).",display_path(&path))),
-                                    Err(error)=>self.error=Some(error),
-                                }
-                            }
-                        }
-                        if ui.button("Copy JSON").clicked(){
-                            match render_json_report(&inv.report) {
-                                Ok(json)=>{ui.ctx().copy_text(json);self.notice=Some("JSON copied. Save outside cache folders; paths may be private.".into());},
-                                Err(error)=>self.error=Some(error.to_string()),
-                            }
-                        }
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
-        ui.separator();
-    }
-
-    fn empty(&mut self, ui: &mut Ui) {
-        ui.add_space(20.0);
-        card(ui, |ui| {
-            ui.add_space(20.0);
-            title(ui, "Explore your local model storage", 24.0);
-            subdued(ui,"Add cache folders to see disk usage, exact duplicates, references and issues. ModelCache Lens never deletes or changes your models.");
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if primary(ui, "Choose cache folders", self.job.is_none()).clicked() {
-                    self.navigate(Page::Sources);
-                }
-                if ui
-                    .add_enabled(self.job.is_none(), egui::Button::new("Try synthetic demo"))
-                    .clicked()
-                {
-                    self.start(Work::Demo { quick: false });
-                }
-            });
-            ui.add_space(20.0);
-        });
-    }
-}
-
-fn metric(ui: &mut Ui, name: &str, value: &str, hint: &str) {
-    let p = Palette::from_ui(ui);
-    card(ui, |ui| {
-        ui.set_min_height(110.0);
-        ui.label(RichText::new(name).color(p.muted).size(13.0));
-        ui.add_space(4.0);
-        ui.label(RichText::new(value).size(27.0).strong());
-        ui.label(RichText::new(hint).size(11.5).color(p.muted));
-    });
-}
-
-fn page_controls(ui: &mut Ui, offset: &mut usize, count: usize) {
-    if *offset >= count {
-        *offset = 0;
-    }
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(*offset > 0, egui::Button::new("Previous"))
-            .clicked()
-        {
-            *offset = offset.saturating_sub(PAGE_SIZE);
+        let mut main = div()
+            .id("main")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p_6()
+            .overflow_y_scroll()
+            .child(header);
+        if self.pending {
+            main = main.child(Tag::info().outline().child("Working…"));
         }
-        ui.label(if count == 0 {
-            "No entries".into()
-        } else {
-            format!(
-                "{}–{} of {}",
-                *offset + 1,
-                offset.saturating_add(PAGE_SIZE).min(count),
-                count
-            )
-        });
-        if ui
-            .add_enabled(
-                offset.saturating_add(PAGE_SIZE) < count,
-                egui::Button::new("Next"),
-            )
-            .clicked()
-        {
-            *offset += PAGE_SIZE;
+        if let Some(e) = &self.error {
+            main = main.child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(sanitize_for_terminal(e)),
+            );
         }
-    });
-}
-
-impl eframe::App for Desktop {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.poll(ui.ctx());
-        let p = Palette::from_ui(ui);
-        egui::Panel::left("workspace_sidebar")
-            .exact_size(224.0)
-            .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(p.sidebar)
-                    .inner_margin(16)
-                    .stroke(Stroke::new(1.0, p.border)),
-            )
-            .show(ui, |ui| {
-                self.sidebar(ui);
-            });
-        egui::CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(22)).show(ui,|ui|{
-            self.toolbar(ui);
-            egui::ScrollArea::vertical().id_salt(format!("workspace_{:?}",self.page)).auto_shrink([false,false]).show(ui,|ui|{
-                if self.job.is_some() {
-                    card(ui,|ui|{ui.horizontal(|ui|{ui.spinner(); title(ui,"Scan in progress",17.0);});subdued(ui,"Working in the background. Your model files will not be modified.");});
-                }
-                if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,sanitize_for_terminal(error));}
-                if let Some(notice)=&self.notice {ui.label(notice);}
-                match self.page {
-                    Page::Sources=>self.setup(ui),
-                    Page::Compare=>{ self.compare_setup(ui); if matches!(self.result,Some(ResultView::Comparison(_))){self.results(ui);} },
-                    _=>{if matches!(self.result,Some(ResultView::Inventory(_))){self.results(ui);} else if self.job.is_none(){self.empty(ui);}}
-                }
-            });
-        });
-        if let Some(smoke) = &self.smoke {
-            if let Some(ResultView::Inventory(inv)) = &self.result {
-                if inv.demo
-                    && inv.report.summary.root_count == 4
-                    && inv.report.summary.duplicate_group_count > 0
-                {
-                    smoke.store(true, Ordering::Release);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(n) = &self.notice {
+            main = main.child(div().text_sm().child(sanitize_for_terminal(n)));
+        }
+        match self.page {
+            Page::Sources => {
+                main = main.child(self.sources(cx));
+            }
+            Page::Compare => {
+                main = main.child(self.comparison(cx));
+            }
+            _ => {
+                if let Some(ResultView::Inventory(inv)) = &self.result {
+                    main = main
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(Tag::info().outline().child(if inv.demo {
+                                    "Synthetic demo"
+                                } else {
+                                    "Local scan"
+                                }))
+                                .child(Tag::secondary().child(
+                                    if inv.report.summary.duplicate_detection_performed {
+                                        "Exact duplicate scan"
+                                    } else {
+                                        "Quick inventory"
+                                    },
+                                )),
+                        )
+                        .child(self.content(inv, cx));
+                } else if !self.pending {
+                    main=main.child(div().p_8().border_1().border_color(cx.theme().border).rounded_lg().flex().flex_col().gap_3().child(IconName::HardDrive).child(div().text_xl().font_semibold().child("Explore your model storage")).child(div().text_sm().text_color(cx.theme().muted_foreground).child("Choose explicit local cache folders, or try a synthetic demo without touching your models.")));
                 }
             }
-            if self.error.is_some() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
+        div()
+            .size_full()
+            .flex()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.sidebar(cx))
+            .child(main)
     }
 }
-
+#[cfg(all(
+    feature = "desktop-capture",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn capture(out: &std::path::Path) -> gpui_kit::Result<()> {
+    use gpui_kit::test::TestWindowExt;
+    use std::future::Future as _;
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        std::sync::Arc::new(AllAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Default::default(),
+                    size: size(px(1200.), px(820.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| Desktop::new(window, cx)),
+        )
+    });
+    cx.run_until_parked();
+    let mut opening = std::pin::pin!(opening);
+    let (handle, entity) = match opening
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(r) => r?,
+        _ => return Err(std::io::Error::other("window open pending").into()),
+    };
+    std::fs::create_dir_all(out)?;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-first-launch.png"))?;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("load-demo", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(cx.update(|cx| {
+        matches!(&entity.read(cx).result, Some(ResultView::Inventory(inv)) if inv.report.summary.root_count==4)
+    }));
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-overview.png"))?;
+    for (page, file) in [
+        (Page::Files, "files"),
+        (Page::Duplicates, "duplicates"),
+        (Page::References, "references"),
+        (Page::Issues, "issues"),
+        (Page::Sources, "sources"),
+        (Page::Compare, "compare"),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            window.click(
+                ElementId::NamedChild(std::sync::Arc::new(page.name().into()), "0-0".into()),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| entity.read(cx).page), page);
+        cx.capture_screenshot(handle)?
+            .save(out.join(format!("gpui-{file}.png")))?;
+    }
+    Ok(())
+}
 #[derive(Parser)]
 #[command(
     name = "modelcache-lens-gui",
@@ -1097,74 +1334,92 @@ impl eframe::App for Desktop {
     about = "Read-only desktop cache inspector"
 )]
 struct Args {
-    /// Open a synthetic demonstration without inspecting real cache paths.
     #[arg(long)]
     demo: bool,
-    /// Verify the shared scanner without opening a window.
     #[arg(long, hide = true)]
     smoke_test: bool,
-    /// Launch a real GUI and close after successfully rendering synthetic results.
     #[arg(long, hide = true)]
     ui_smoke_test: bool,
-    /// Print widget positions for recording the actual synthetic GUI on a test display.
-    #[arg(long, hide = true, conflicts_with_all = ["smoke_test", "ui_smoke_test"])]
+    #[arg(long,hide=true,conflicts_with_all=["smoke_test","ui_smoke_test"])]
     demo_capture: bool,
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[arg(long, hide = true)]
+    capture: Option<PathBuf>,
 }
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> gpui_kit::Result<()> {
     let args = Args::parse();
     if args.smoke_test {
-        match execute(Work::Demo { quick: false }) {
+        return match execute(Work::Demo { quick: false }) {
             Ok(ResultView::Inventory(inv))
                 if inv.report.summary.root_count == 4
                     && inv.report.summary.duplicate_group_count > 0 =>
             {
-                return Ok(())
+                Ok(())
             }
-            _ => return Err("Desktop synthetic smoke test failed".into()),
-        }
+            _ => Err(std::io::Error::other("Desktop synthetic smoke test failed").into()),
+        };
     }
-    let smoke = Arc::new(AtomicBool::new(false));
-    let app_smoke = smoke.clone();
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 800.0])
-            .with_min_inner_size([740.0, 540.0]),
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "ModelCache Lens",
-        options,
-        Box::new(move |cc| {
-            theme(&cc.egui_ctx, true);
-            let mut app = Desktop::default();
-            if args.ui_smoke_test {
-                app.smoke = Some(app_smoke);
-            }
-            app.demo_capture = args.demo_capture;
-            if args.demo || args.ui_smoke_test || args.demo_capture {
-                app.start(Work::Demo { quick: false });
-            }
-            Ok(Box::new(app))
-        }),
-    )?;
-    if args.ui_smoke_test && !smoke.load(Ordering::Acquire) {
-        return Err("Did not render expected demo results".into());
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if let Some(out) = args.capture {
+        return capture(&out);
+    }
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = completed.clone();
+    let should_smoke = args.ui_smoke_test;
+    gpui_kit::application()
+        .with_assets(AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1200.), px(820.)),
+                    })),
+                    window_min_size: Some(size(px(960.), px(640.))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    window.set_window_title("ModelCache Lens");
+                    cx.new(|cx| {
+                        let mut desktop = Desktop::new(window, cx);
+                        desktop.demo_capture = args.demo_capture;
+                        if args.demo || should_smoke || args.demo_capture {
+                            desktop.start(Work::Demo { quick: false }, cx);
+                        }
+                        if should_smoke {
+                            desktop.ui_smoke = Some(result);
+                        }
+                        desktop
+                    })
+                },
+            )
+            .detach_and_log_err(cx);
+        });
+    if should_smoke && !completed.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(std::io::Error::other("GUI smoke test did not load demo").into());
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn no_automatic_roots_or_scan() {
-        let app = Desktop::default();
-        assert!(root_specs(&app.inputs).is_empty());
-        assert!(app.job.is_none());
+        assert!(root_specs(&[RootInput {
+            kind: RootKind::Ollama,
+            path: PathBuf::new()
+        }])
+        .is_empty());
         assert!(execute(Work::Scan {
             roots: vec![],
             quick: false
@@ -1172,7 +1427,7 @@ mod tests {
         .is_err());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn desktop_demo_uses_shared_scanner_and_exact_mode() {
         let ResultView::Inventory(inv) = execute(Work::Demo { quick: false }).unwrap() else {
             panic!("Expected inventory");
@@ -1187,7 +1442,7 @@ mod tests {
             .all(|p| inv.report.files[p[0]].logical_bytes >= inv.report.files[p[1]].logical_bytes));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn quick_scan_does_not_hash_or_write_cache() {
         let fixture = tempfile::tempdir().unwrap();
         let file = fixture.path().join("model.gguf");
@@ -1202,7 +1457,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn export_refuses_cache_and_overwrite() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache");
@@ -1220,22 +1475,5 @@ mod tests {
         assert!(export_json(&allowed, &inv, &[]).is_err());
         assert_eq!(std::fs::read(&allowed).unwrap(), before);
         assert_eq!(load_scan_report(&allowed).unwrap(), inv.report);
-    }
-
-    #[test]
-    fn switching_workspace_pages_resets_pagination_without_changing_scan_settings() {
-        let mut app = Desktop::default();
-        let root = tempfile::tempdir().unwrap();
-        app.inputs[0].path = root.path().to_path_buf();
-        app.quick = false;
-        app.offset = 50;
-        app.navigate(Page::Files);
-        assert_eq!(app.offset, 0);
-        assert_eq!(app.page, Page::Files);
-        assert_eq!(root_specs(&app.inputs)[0].path, root.path());
-        assert!(!app.quick);
-        app.navigate(Page::Compare);
-        assert_eq!(app.page, Page::Compare);
-        assert!(app.job.is_none());
     }
 }

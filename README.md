@@ -5,7 +5,9 @@ It inspects explicitly supplied cache directories without scanning home director
 
 ### Desktop preview
 
-![Native desktop application demo using synthetic fixtures](docs/desktop-demo.gif)
+![Previous desktop build using synthetic fixtures](docs/desktop-demo.gif)
+
+*Previous desktop build; the updated workspace recording will follow native CI verification.*
 
 ### Terminal preview (CLI/TUI)
 
@@ -19,7 +21,7 @@ It inspects explicitly supplied cache directories without scanning home director
 | TUI | Keyboard-driven dashboard in a terminal | `modelcache-lens demo --tui` |
 | CLI | Scripting, JSON reports, CI and automation | `modelcache-lens scan --help` |
 
-The desktop is a native Rust application using eframe/egui and native file dialogs, not a browser or WebView. It uses the same scanner, accounting rules and report schema as the CLI/TUI. The optional `desktop` Cargo feature keeps headless installations lightweight. The workspace styling takes inspiration from [Zed’s GPUI](https://github.com/zed-industries/gpui) and its desktop layout conventions; rendering continues to use eframe. Scan configuration and comparisons are separate from the results dashboard.
+The desktop is a native Rust application built with [GPUI Kit](https://github.com/longbridge/gpui-kit), not a browser or WebView. It uses the same read-only scanner and report schema as the CLI/TUI. The optional `desktop` feature keeps terminal-only builds lightweight.
 
 ## Features
 
@@ -51,25 +53,38 @@ The desktop is a native Rust application using eframe/egui and native file dialo
 
 ## Install a release
 
-Download the appropriate package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases).
-**Feature availability:** Desktop starts with the 0.4.0 release when published. Existing v0.3.0 releases contain CLI/TUI only; do not expect graphical launchers in old packages. The CLI/TUI remains separately installable.
+### Desktop app
 
-Each release includes SHA-256 checksums. The installers are unsigned; follow your operating system's security policies and build from source if installation is blocked.
+Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). The desktop first becomes available in v0.4.0; v0.3.0 only includes CLI/TUI.
 
-| Platform | CLI/TUI | Desktop (0.4.0+) |
-| --- | --- | --- |
-| Debian / Ubuntu, x86-64 | `.deb` | `modelcache-lens-desktop_*.deb` (application menu) |
-| Fedora, x86-64 | `.rpm` | `modelcache-lens-desktop-*.rpm` (application menu) |
-| macOS, Apple Silicon or Intel | CLI `.dmg` with installer | Desktop `.dmg`: drag the app into Applications |
-| Windows, x86-64 | `.msi` installer | Desktop `.exe`: launch directly, no installer |
+| Platform | Desktop download |
+| --- | --- |
+| Debian / Ubuntu, x86-64 | `modelcache-lens-desktop_*.deb` |
+| Fedora, x86-64 | `modelcache-lens-desktop-*.rpm` |
+| macOS Apple Silicon / Intel | Desktop `.dmg` (drag the app into Applications) |
+| Windows x86-64 | Desktop `.exe` (portable) |
 
-Linux: use `sudo apt install ./filename.deb` or `sudo dnf install ./filename.rpm`, or your graphical software installer. A running desktop session, OpenGL and a working file picker (XDG Desktop Portal or Zenity) are needed. The CLI/TUI installers do not require a graphical environment.
+Linux requires a graphical session, compatible Vulkan graphics drivers and a working XDG desktop portal. Software Vulkan may also work. Install the DEB/RPM using your package manager. Desktop packages are unsigned or ad-hoc signed, not notarized; use your platform's security policy. Each release includes SHA-256 checksums for integrity.
 
-Run **modelcache-lens --version** and **modelcache-lens demo --tui** after installation.
-Packages install only the selected interface, not models, and never scan or change existing cache directories during installation.
-On Linux uninstall with your package manager; on Windows use Installed Apps.
-On macOS the CLI installer places the command in /usr/local/bin; follow the disk image's uninstall instructions. Remove the desktop app from Applications to uninstall it. The portable Windows desktop executable has no installer or PATH changes.
-See the release notes for exact platform coverage.
+### CLI / TUI
+
+Install only the terminal binary (no desktop dependencies, no sudo). Review the installer before running it. The script fetches the platform binary and validates its SHA-256 checksum and version.
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.sh -o install-modelcache-lens.sh
+sh install-modelcache-lens.sh
+```
+
+Windows PowerShell:
+
+```powershell
+curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.ps1 -o install-modelcache-lens.ps1
+.\install-modelcache-lens.ps1
+```
+
+The v0.4.0 URLs become available once that release is published. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
 
 ## Install from source
 
@@ -89,7 +104,7 @@ modelcache-lens-gui
 modelcache-lens-gui --demo
 ```
 
-No model downloads or GPU compute are required for the demo. A graphical desktop with compatible OpenGL is required for the GUI.
+No model downloads or GPU compute are required for the demo. A graphical session and compatible graphics drivers are required for the GUI. On Linux, install libxcb, libxkbcommon, libxkbcommon-x11 and fontconfig development packages before building.
 
 ### Desktop workflow
 
