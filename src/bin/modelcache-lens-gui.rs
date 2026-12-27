@@ -179,6 +179,7 @@ struct Desktop {
     compare_before: Option<PathBuf>,
     compare_after: Option<PathBuf>,
     smoke: Option<Arc<AtomicBool>>,
+    demo_capture: bool,
 }
 
 impl Default for Desktop {
@@ -199,6 +200,7 @@ impl Default for Desktop {
             compare_before: None,
             compare_after: None,
             smoke: None,
+            demo_capture: false,
         }
     }
 }
@@ -431,11 +433,24 @@ impl Desktop {
                 (Page::References, "References"),
                 (Page::Issues, "Issues"),
             ] {
-                if ui.selectable_value(&mut self.page, page, name).clicked() {
+                let response = ui.selectable_value(&mut self.page, page, name);
+                if response.clicked() {
                     self.offset = 0;
+                }
+                // Disclose UI coordinates only in the explicit synthetic capture mode.
+                if self.demo_capture && inv.demo {
+                    let center = response.rect.center() * ui.ctx().pixels_per_point();
+                    println!(
+                        "DEMO_TAB {page:?} {} {}",
+                        center.x.round() as i32,
+                        center.y.round() as i32
+                    );
                 }
             }
         });
+        if self.demo_capture && inv.demo {
+            println!("DEMO_ACTIVE {:?}", self.page);
+        }
         ui.separator();
         match self.page {
             Page::Overview => {
@@ -730,6 +745,9 @@ struct Args {
     /// Launch a real GUI and close after successfully rendering synthetic results.
     #[arg(long, hide = true)]
     ui_smoke_test: bool,
+    /// Print widget positions for recording the actual synthetic GUI on a test display.
+    #[arg(long, hide = true, conflicts_with_all = ["smoke_test", "ui_smoke_test"])]
+    demo_capture: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -764,7 +782,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if args.ui_smoke_test {
                 app.smoke = Some(app_smoke);
             }
-            if args.demo || args.ui_smoke_test {
+            app.demo_capture = args.demo_capture;
+            if args.demo || args.ui_smoke_test || args.demo_capture {
                 app.start(Work::Demo { quick: false });
             }
             Ok(Box::new(app))

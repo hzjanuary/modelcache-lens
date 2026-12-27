@@ -73,7 +73,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm xvfb xauth libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
+          sudo apt-get install -y --no-install-recommends rpm xvfb xauth ffmpeg xdotool libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
           bash packaging/linux.sh "$VERSION" target/release/modelcache-lens dist
           bash packaging/desktop-linux.sh "$VERSION" target/release/modelcache-lens-gui dist
       - name: Install and test Debian package
@@ -90,6 +90,7 @@ jobs:
           test -f /usr/share/applications/modelcache-lens.desktop
           modelcache-lens-gui --smoke-test
           LIBGL_ALWAYS_SOFTWARE=1 timeout 45s xvfb-run -a modelcache-lens-gui --ui-smoke-test
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 90s xvfb-run -a -s "-screen 0 1280x960x24" bash packaging/record-desktop-demo.sh /usr/bin/modelcache-lens-gui media/desktop-demo.gif
           sudo apt-get remove -y modelcache-lens-desktop
           test ! -e /usr/bin/modelcache-lens-gui
           test ! -e /usr/share/applications/modelcache-lens.desktop
@@ -134,6 +135,14 @@ jobs:
           $p = Start-Process -FilePath $gui -ArgumentList '--smoke-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw 'Desktop synthetic smoke test failed' }
           Copy-Item $gui "dist/modelcache-lens-desktop-$env:VERSION-windows-x86_64.exe"
+      - name: Retain real desktop demo
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-demo-preview
+          path: media/desktop-demo.gif
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
