@@ -5,9 +5,7 @@ It inspects explicitly supplied cache directories without scanning home director
 
 ### Desktop preview
 
-![Previous desktop build using synthetic fixtures](docs/desktop-demo.gif)
-
-*Previous desktop build; the updated workspace recording will follow native CI verification.*
+![Native desktop application demo using synthetic fixtures](docs/desktop-demo.gif)
 
 ### Terminal preview (CLI/TUI)
 
