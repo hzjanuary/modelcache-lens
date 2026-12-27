@@ -3,6 +3,12 @@
 ModelCache Lens is a read-only Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches.
 It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying cache files. Explicit desktop report exports create a new JSON file outside selected caches.
 
+### Desktop preview
+
+![Native desktop application demo using synthetic fixtures](docs/desktop-demo.gif)
+
+### Terminal preview (CLI/TUI)
+
 ![Interactive demo using synthetic fixtures](docs/demo.gif)
 
 ## Choose your interface
