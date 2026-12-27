@@ -5,7 +5,9 @@ It inspects explicitly supplied cache directories without scanning home director
 
 ### Desktop preview
 
-![Native desktop application demo using synthetic fixtures](docs/desktop-demo.gif)
+![Previous desktop build using synthetic fixtures](docs/desktop-demo.gif)
+
+*Previous desktop build; the updated workspace recording will follow native CI verification.*
 
 ### Terminal preview (CLI/TUI)
 
@@ -19,7 +21,7 @@ It inspects explicitly supplied cache directories without scanning home director
 | TUI | Keyboard-driven dashboard in a terminal | `modelcache-lens demo --tui` |
 | CLI | Scripting, JSON reports, CI and automation | `modelcache-lens scan --help` |
 
-The desktop is a native Rust application using eframe/egui and native file dialogs, not a browser or WebView. It uses the same scanner, accounting rules and report schema as the CLI/TUI. The optional `desktop` Cargo feature keeps headless installations lightweight.
+The desktop is a native Rust application using eframe/egui and native file dialogs, not a browser or WebView. It uses the same scanner, accounting rules and report schema as the CLI/TUI. The optional `desktop` Cargo feature keeps headless installations lightweight. The workspace styling takes inspiration from [Zed’s GPUI](https://github.com/zed-industries/gpui) and its desktop layout conventions; rendering continues to use eframe. Scan configuration and comparisons are separate from the results dashboard.
 
 ## Features
 
