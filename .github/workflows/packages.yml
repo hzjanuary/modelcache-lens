@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm xvfb xauth ffmpeg xdotool libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
+          sudo apt-get install -y --no-install-recommends rpm xvfb xauth ffmpeg python3-pil xdotool libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
           bash packaging/linux.sh "$VERSION" target/release/modelcache-lens dist
           bash packaging/desktop-linux.sh "$VERSION" target/release/modelcache-lens-gui dist
       - name: Install and test Debian package
@@ -97,10 +97,17 @@ jobs:
           export XDG_RUNTIME_DIR="$(mktemp -d)"
           chmod 700 "$XDG_RUNTIME_DIR"
           WGPU_BACKEND=vulkan timeout 45s xvfb-run -a modelcache-lens-gui --ui-smoke-test
-          WGPU_BACKEND=vulkan timeout 90s xvfb-run -a -s "-screen 0 1280x960x24" bash packaging/record-desktop-demo.sh /usr/bin/modelcache-lens-gui media/desktop-demo.gif
           sudo apt-get remove -y modelcache-lens-desktop
           test ! -e /usr/bin/modelcache-lens-gui
           test ! -e /usr/share/applications/modelcache-lens.desktop
+      - name: Capture real GPUI frames with input and pixel verification
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo build --locked --features desktop-capture --bin modelcache-lens-gui
+          bash packaging/record-desktop-demo.sh target/debug/modelcache-lens-gui media/desktop-demo.gif
       - name: Install and test RPM on Fedora
         if: runner.os == 'Linux'
         shell: bash

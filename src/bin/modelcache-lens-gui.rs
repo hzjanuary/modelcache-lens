@@ -1244,7 +1244,7 @@ impl Render for Desktop {
     feature = "desktop-capture",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn capture(out: &std::path::Path) -> gpui_kit::Result<()> {
+fn capture(out: &std::path::Path, motion: bool) -> gpui_kit::Result<()> {
     use gpui_kit::test::TestWindowExt;
     use std::future::Future as _;
     let mut cx = HeadlessAppContext::with_platform(
@@ -1301,6 +1301,81 @@ fn capture(out: &std::path::Path) -> gpui_kit::Result<()> {
     }));
     cx.capture_screenshot(handle)?
         .save(out.join("gpui-overview.png"))?;
+    if motion {
+        // Capture actual GPUI-rendered frames and the exact positions dispatched to the
+        // window. A video encoder can annotate the offscreen pointer without faking UI.
+        let mut manifest = std::fs::File::create(out.join("motion.csv"))?;
+        let mut frame = 0usize;
+        let mut cursor = point(px(110.), px(147.));
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(cursor, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let name = format!("frame-{frame:03}.png");
+        cx.capture_screenshot(handle)?.save(out.join(&name))?;
+        writeln!(
+            manifest,
+            "{name},{},{},48,0",
+            cursor.x.as_f32(),
+            cursor.y.as_f32()
+        )?;
+        frame += 1;
+        for page in [
+            Page::Files,
+            Page::Duplicates,
+            Page::References,
+            Page::Overview,
+        ] {
+            let id = ElementId::NamedChild(std::sync::Arc::new(page.name().into()), "0-0".into());
+            let target = cx
+                .update_window(handle, |_, window, _| {
+                    window.find(id.clone()).bounds().center()
+                })
+                .unwrap();
+            let start = cursor;
+            for step in 1..=12 {
+                let t = step as f32 / 12.;
+                let ease = t * t * (3. - 2. * t);
+                cursor = point(
+                    px(start.x.as_f32() + (target.x.as_f32() - start.x.as_f32()) * ease),
+                    px(start.y.as_f32() + (target.y.as_f32() - start.y.as_f32()) * ease),
+                );
+                cx.update_window(handle, |_, window, cx| {
+                    window.simulate_mouse_move(cursor, cx);
+                    window.render_frame(cx);
+                })
+                .unwrap();
+                let name = format!("frame-{frame:03}.png");
+                cx.capture_screenshot(handle)?.save(out.join(&name))?;
+                writeln!(
+                    manifest,
+                    "{name},{},{},1,0",
+                    cursor.x.as_f32(),
+                    cursor.y.as_f32()
+                )?;
+                frame += 1;
+            }
+            cx.update_window(handle, |_, window, cx| window.click(id, cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+            assert_eq!(cx.update(|cx| entity.read(cx).page), page);
+            let name = format!("frame-{frame:03}.png");
+            cx.capture_screenshot(handle)?.save(out.join(&name))?;
+            writeln!(
+                manifest,
+                "{name},{},{},48,1",
+                target.x.as_f32(),
+                target.y.as_f32()
+            )?;
+            frame += 1;
+        }
+        return Ok(());
+    }
     for (page, file) in [
         (Page::Files, "files"),
         (Page::Duplicates, "duplicates"),
@@ -1348,6 +1423,12 @@ struct Args {
     ))]
     #[arg(long, hide = true)]
     capture: Option<PathBuf>,
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[arg(long, hide = true)]
+    capture_motion: Option<PathBuf>,
 }
 fn main() -> gpui_kit::Result<()> {
     let args = Args::parse();
@@ -1367,7 +1448,14 @@ fn main() -> gpui_kit::Result<()> {
         any(target_os = "linux", target_os = "macos")
     ))]
     if let Some(out) = args.capture {
-        return capture(&out);
+        return capture(&out, false);
+    }
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if let Some(out) = args.capture_motion {
+        return capture(&out, true);
     }
     let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result = completed.clone();
