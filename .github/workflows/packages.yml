@@ -73,7 +73,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm xvfb xauth ffmpeg xdotool libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
+          sudo apt-get install -y --no-install-recommends rpm xvfb xauth ffmpeg xdotool libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
           bash packaging/linux.sh "$VERSION" target/release/modelcache-lens dist
           bash packaging/desktop-linux.sh "$VERSION" target/release/modelcache-lens-gui dist
       - name: Install and test Debian package

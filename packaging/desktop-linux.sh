@@ -25,7 +25,7 @@ Architecture: amd64
 Maintainer: ModelCache Lens contributors
 Section: utils
 Priority: optional
-Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libwayland-client0
+Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
 Recommends: xdg-desktop-portal, zenity
 Homepage: https://github.com/hzjanuary/modelcache-lens
 Description: Read-only local AI model cache desktop inspector
@@ -52,7 +52,7 @@ Source1: LICENSE
 Source2: modelcache-lens.desktop
 Source3: modelcache-lens.svg
 BuildArch: x86_64
-Requires: libGL.so.1()(64bit), libEGL.so.1()(64bit), libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libxcb.so.1()(64bit), libxkbcommon.so.0()(64bit), libwayland-client.so.0()(64bit)
+Requires: libGL.so.1()(64bit), libEGL.so.1()(64bit), libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libxcb.so.1()(64bit), libxkbcommon.so.0()(64bit), libxkbcommon-x11.so.0()(64bit), libwayland-client.so.0()(64bit)
 Recommends: xdg-desktop-portal, zenity
 %description
 Native Rust graphical application with explicit folder selection.
