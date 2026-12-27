@@ -45,7 +45,7 @@ jobs:
           - platform: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,7 +59,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
       - name: Build native executable
-        run: cargo build --locked --release
+        run: cargo build --locked --release --features desktop
       - name: Version
         shell: bash
         run: |
@@ -73,8 +73,9 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm
+          sudo apt-get install -y --no-install-recommends rpm xvfb xauth libgl1 libegl1 libxkbcommon0 libx11-6 libx11-xcb1 libxcb1 libwayland-client0
           bash packaging/linux.sh "$VERSION" target/release/modelcache-lens dist
+          bash packaging/desktop-linux.sh "$VERSION" target/release/modelcache-lens-gui dist
       - name: Install and test Debian package
         if: runner.os == 'Linux'
         shell: bash
@@ -85,6 +86,13 @@ jobs:
           python3 packaging/smoke-release.py modelcache-lens "$VERSION"
           sudo apt-get remove -y modelcache-lens
           test ! -e /usr/bin/modelcache-lens
+          sudo apt-get install -y --no-install-recommends "./dist/modelcache-lens-desktop_${VERSION}_amd64.deb"
+          test -f /usr/share/applications/modelcache-lens.desktop
+          modelcache-lens-gui --smoke-test
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 45s xvfb-run -a modelcache-lens-gui --ui-smoke-test
+          sudo apt-get remove -y modelcache-lens-desktop
+          test ! -e /usr/bin/modelcache-lens-gui
+          test ! -e /usr/share/applications/modelcache-lens.desktop
       - name: Install and test RPM on Fedora
         if: runner.os == 'Linux'
         shell: bash
@@ -96,6 +104,12 @@ jobs:
             python3 /smoke/smoke-release.py modelcache-lens "$VERSION"
             dnf remove -y modelcache-lens
             test ! -e /usr/bin/modelcache-lens
+            dnf install -y --setopt=install_weak_deps=False "/packages/modelcache-lens-desktop-$VERSION-1.x86_64.rpm"
+            modelcache-lens-gui --smoke-test
+            test -f /usr/share/applications/modelcache-lens.desktop
+            dnf remove -y modelcache-lens-desktop
+            test ! -e /usr/bin/modelcache-lens-gui
+            test ! -e /usr/share/applications/modelcache-lens.desktop
           '
       - name: Build and test macOS disk image
         if: runner.os == 'macOS'
@@ -107,10 +121,19 @@ jobs:
             *) exit 1 ;;
           esac
           bash packaging/package-macos.sh "$VERSION" target/release/modelcache-lens dist "$arch" --smoke-test
+          bash packaging/desktop-macos.sh "$VERSION" target/release/modelcache-lens-gui dist "$arch"
       - name: Build and test Windows MSI
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./packaging/package-windows.ps1 -Version $env:VERSION -Binary target/release/modelcache-lens.exe -OutputDirectory dist -LicensePath LICENSE -SmokeTest
+      - name: Verify and stage Windows desktop executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gui = Resolve-Path target/release/modelcache-lens-gui.exe
+          $p = Start-Process -FilePath $gui -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Desktop synthetic smoke test failed' }
+          Copy-Item $gui "dist/modelcache-lens-desktop-$env:VERSION-windows-x86_64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
@@ -147,12 +170,13 @@ jobs:
           tag="v$version"
           cd release-assets
           # Require exactly one tested package for each planned OS/architecture.
-          test "$(find . -maxdepth 1 -name '*.deb' | wc -l)" -eq 1
-          test "$(find . -maxdepth 1 -name '*.rpm' | wc -l)" -eq 1
-          test "$(find . -maxdepth 1 -name '*.dmg' | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -name '*.deb' | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -name '*.rpm' | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -name '*.dmg' | wc -l)" -eq 4
           test "$(find . -maxdepth 1 -name '*.msi' | wc -l)" -eq 1
+          test "$(find . -maxdepth 1 -name '*.exe' | wc -l)" -eq 1
           find . -maxdepth 1 -type f -printf '%f\n' | sort
-          sha256sum -- *.deb *.rpm *.dmg *.msi > SHA256SUMS
+          sha256sum -- *.deb *.rpm *.dmg *.msi *.exe > SHA256SUMS
           sha256sum --check SHA256SUMS
           cd ..
           # Never replace an existing tag, draft or release.
@@ -166,6 +190,6 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "ModelCache Lens $version" --notes-file packaging/release-notes.md --draft \
-            release-assets/*.deb release-assets/*.rpm release-assets/*.dmg release-assets/*.msi release-assets/SHA256SUMS
+            release-assets/*.deb release-assets/*.rpm release-assets/*.dmg release-assets/*.msi release-assets/*.exe release-assets/SHA256SUMS
           gh release edit "$tag" --draft=false
           gh release view "$tag" --json tagName,isDraft,url,assets

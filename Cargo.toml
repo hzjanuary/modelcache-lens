@@ -1,12 +1,24 @@
 [package]
 name = "modelcache-lens"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
-description = "Read-only CLI and TUI inspector for local AI model caches"
+description = "Read-only CLI, TUI and desktop inspector for local AI model caches"
+default-run = "modelcache-lens"
 readme = "README.md"
 
+[features]
+default = []
+desktop = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "modelcache-lens-gui"
+path = "src/bin/modelcache-lens-gui.rs"
+required-features = ["desktop"]
+
 [dependencies]
+eframe = { version = "0.38.1", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
+rfd = { version = "0.18.0", optional = true }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 ratatui = "0.29"

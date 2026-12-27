@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- Add optional native Rust desktop application with explicit folder picker, background quick/full scans, themed overview, largest-file search, duplicates, reference and issue views.
+- Share the existing read-only scanner, JSON schema, comparison and accounting logic with CLI/TUI; no automatic scan or deletion.
+- Export new JSON reports outside selected roots, copy JSON, and compare two explicitly selected reports offline.
+- Stage separate Linux desktop DEB/RPM, macOS desktop DMG applications and a portable Windows EXE alongside the existing CLI/TUI packages.
+- Validate the desktop feature in native CI and smoke-test installed Linux GUI rendering with synthetic data.
+
 ## 0.3.0
 
 - Compare two saved scan JSON reports offline; show signed recorded metric changes only for comparable roots, measurement semantics and duplicate detection modes.

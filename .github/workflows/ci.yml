@@ -36,3 +36,9 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --all-targets
+
+      - name: Check optional native desktop build
+        run: cargo clippy --locked --all-targets --features desktop -- -D warnings
+
+      - name: Test optional desktop and shared scanner
+        run: cargo test --locked --all-targets --features desktop
