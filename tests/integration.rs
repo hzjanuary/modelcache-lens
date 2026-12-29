@@ -602,8 +602,11 @@ fn windows_cli_deduplicates_hardlinks_but_counts_distinct_copies() {
 #[test]
 fn cli_cleanup_preview_and_non_terminal_interactive_refusal_are_read_only() {
     let tmp = TempDir::new().expect("tempdir");
-    let models = tmp.path().join("standalone");
-    let recovery = tmp.path().join("recovery");
+    // Resolve the test-owned temp directory, since macOS may expose TMPDIR
+    // through a system symlink. Production cleanup still rejects linked paths.
+    let base = tmp.path().canonicalize().unwrap();
+    let models = base.join("standalone");
+    let recovery = base.join("recovery");
     fs::create_dir(&models).unwrap();
     fs::create_dir(&recovery).unwrap();
     let file = models.join("example.gguf");
@@ -631,15 +634,15 @@ fn cli_cleanup_preview_and_non_terminal_interactive_refusal_are_read_only() {
         "--quarantine-dir".to_string(),
         recovery.display().to_string(),
     ];
-    let before = snapshot_tree(tmp.path());
+    let before = snapshot_tree(&base);
     let preview = bin_cmd().args(&args).output().unwrap();
     assert!(preview.status.success(), "{:?}", preview);
     assert!(String::from_utf8_lossy(&preview.stdout).contains("Preview only"));
     assert!(String::from_utf8_lossy(&preview.stdout).contains("SHA-256:"));
-    assert_eq!(snapshot_tree(tmp.path()), before);
+    assert_eq!(snapshot_tree(&base), before);
     let refused = bin_cmd().args(&args).arg("--interactive").output().unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("requires a terminal"));
-    assert_eq!(snapshot_tree(tmp.path()), before);
+    assert_eq!(snapshot_tree(&base), before);
     assert_eq!(fs::read_dir(&recovery).unwrap().count(), 0);
 }
