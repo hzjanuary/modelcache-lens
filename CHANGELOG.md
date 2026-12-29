@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Add a separate opt-in desktop cleanup preview for one explicitly chosen standalone non-sharded GGUF file, with SHA-256, identity, root and link checks. Reject malformed or unsupported bounded GGUF headers/metadata and shard metadata even in renamed files.
+- Quarantine via a deliberate native confirmation popup and same-volume no-replace rename, with a recovery receipt. Restore without overwrite or independently confirm irreversible purge of the exact quarantined file after read-only verification and a cancellable five-second countdown. Compact file cards keep technical metadata in Details. Quarantine itself does not reclaim disk space.
+- Keep all scanning, comparison and CLI/TUI operations read-only; exclude provider-managed caches and shared objects.
+
 ## 0.4.0
 
 - Add optional native Rust desktop application using GPUI Kit with explicit folder picker, background quick/full scans, themed overview, largest-file search, duplicates, reference and issue views.

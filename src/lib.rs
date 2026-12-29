@@ -1,3 +1,4 @@
+pub mod cleanup;
 pub mod compare;
 pub mod demo;
 pub mod model;

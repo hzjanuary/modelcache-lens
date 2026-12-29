@@ -884,7 +884,7 @@ fn build_scan_summary(
     }
 }
 
-fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1079,12 +1079,12 @@ fn path_identity_matches(_meta: &fs::Metadata, _expected: FileIdentity) -> bool 
 }
 
 #[cfg(not(windows))]
-fn open_file_identity(_file: &fs::File, meta: &fs::Metadata) -> FileIdentity {
+pub(crate) fn open_file_identity(_file: &fs::File, meta: &fs::Metadata) -> FileIdentity {
     metadata_identity(meta)
 }
 
 #[cfg(windows)]
-fn open_file_identity(file: &fs::File, _meta: &fs::Metadata) -> FileIdentity {
+pub(crate) fn open_file_identity(file: &fs::File, _meta: &fs::Metadata) -> FileIdentity {
     windows_file_identity(file)
 }
 

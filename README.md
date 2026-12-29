@@ -1,11 +1,15 @@
 # ModelCache Lens
 
-ModelCache Lens is a read-only Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches.
+ModelCache Lens is a Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches. Scanning and comparison remain read-only; the desktop has a separate opt-in cleanup workflow for explicitly selected standalone GGUF files.
 It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying cache files. Explicit desktop report exports create a new JSON file outside selected caches.
 
 ### Desktop preview
 
 ![Native GPUI desktop demo using synthetic fixtures](docs/desktop-demo.gif)
+
+### Cleanup preview
+
+![Native desktop cleanup popup, five-second countdown, cancel permanent deletion and restore using synthetic fixtures](docs/cleanup-demo.gif)
 
 ### Terminal preview (CLI/TUI)
 
@@ -36,7 +40,7 @@ The desktop is a native Rust application built with [GPUI Kit](https://github.co
 - **Exact duplicate detection (streaming SHA-256)**:
   - Hashes only same-size candidate files using streaming 64 KiB reads.
   - Reports an **upper bound on duplicated distinct known-file objects only** (excluding `unknown` identities and not accounting for CoW/reflink block sharing).
-  - Never claims reclaimable disk savings and never deletes or modifies files.
+  - Scanning never claims reclaimable disk savings and never deletes or modifies files.
 - **Desktop dashboard**: Explicit provider/folder selection, responsive background scans, quick/exact modes, light/dark themes, per-root metrics, searchable largest files, duplicate groups, references, issues and offline comparisons. Copy JSON or create a new report outside selected cache directories.
 - **Quick inventory**: Inspect metadata and bounded manifests without hashing model files; browse largest files, filter by size, or use strict exit status for automation.
 - **Offline report comparison**: Compare two saved JSON scans to inspect recorded size, count and duplicate-group changes without touching cache paths.
@@ -53,7 +57,7 @@ The desktop is a native Rust application built with [GPUI Kit](https://github.co
 
 ### Desktop app
 
-Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). The desktop first becomes available in v0.4.0; v0.3.0 only includes CLI/TUI.
+Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). Desktop was introduced in v0.4.0; v0.3.0 only includes CLI/TUI. The separate opt-in Cleanup tab is new in v0.5.0.
 
 | Platform | Desktop download |
 | --- | --- |
@@ -71,18 +75,18 @@ Install only the terminal binary (no desktop dependencies, no sudo). Review the 
 Linux / macOS:
 
 ```sh
-curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.sh -o install-modelcache-lens.sh
+curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.5.0/install.sh -o install-modelcache-lens.sh
 sh install-modelcache-lens.sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.4.0/install.ps1 -o install-modelcache-lens.ps1
+curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.5.0/install.ps1 -o install-modelcache-lens.ps1
 .\install-modelcache-lens.ps1
 ```
 
-The v0.4.0 URLs become available once that release is published. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
+The v0.5.0 URLs become available once that release is published. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
 
 ## Install from source
 
@@ -112,6 +116,26 @@ No model downloads or GPU compute are required for the demo. A graphical session
 4. Save or copy the JSON only when needed. Saved reports include local paths. Report export refuses existing files and destinations within selected cache roots; comparisons read only the two selected report files and do not reopen cache paths.
 
 The desktop does not automatically locate caches, delete models or recommend safe deletions. Try the synthetic demo without choosing any real folder.
+
+### Explicit desktop cleanup (standalone GGUF only)
+
+The **Cleanup** tab is separate from inventory and does not accept imported reports or automatically select duplicate candidates. CLI/TUI continue to be read-only.
+
+1. Stop model servers, downloads and other applications accessing the files. Configure a standalone **llama.cpp** directory in **Scan sources**.
+2. In **Cleanup**, choose exactly one .gguf file and an existing directory outside all configured cache roots, on the same filesystem.
+3. Prepare a read-only preview. Review the exact model name, canonical path and logical size. Open Details to inspect SHA-256 and the quarantine destination. The tool checks regular files, stable identity, hardlink count, symlinks/reparse points, provider layouts and changed metadata/content. A bounded little-endian GGUF v2/v3 header and metadata check rejects malformed, unsupported or oversized headers, duplicate metadata keys, and all conventional split keys even if a shard was renamed. The check accepts at most 128 MiB of header/metadata/descriptors, 65,536 metadata entries, 100,000 tensors, and 2 million array items; nested arrays and unknown type IDs are refused. It checks descriptor boundaries but does not decode or validate all quantized tensor contents or infer model dependencies.
+4. Choose Move to quarantine. A native popup revalidates the file and requires an explicit confirmation before the no-overwrite move into a unique recovery directory with a receipt. Cancel or dismiss the popup before confirming to leave the file unchanged. **Quarantine does not free disk space.** It makes the model unavailable to its original path.
+5. Restore it without overwriting another file, or review permanent deletion. The popup verifies the exact quarantined file, then displays a five-second countdown; only afterwards does an explicit Delete button appear. Cancel, Escape or dismiss before confirmation to preserve the file. Expiry alone never deletes anything. A committed filesystem operation shows a busy state and cannot be cancelled unsafely. This is irreversible. Actual space freed is filesystem-dependent; logical size is not a reclaimable-space estimate.
+
+The receipt stays beside the quarantined file if the app closes or a move/purge check fails. It records the original path and hash; the current application session can restore or purge. If it ends, manually recover the file using the receipt, without overwriting a replacement. A failed purge can leave a `purge-pending.gguf` file; retain it and inspect the recovery folder.
+
+Cleanup excludes Hugging Face snapshots, Xet/shared blobs, Ollama manifests/layers, LM Studio managed models, sharded GGUF names and linked files. Choosing a different provider label does not make known managed layouts eligible. Use the provider's own model management instead:
+
+- [Ollama CLI](https://docs.ollama.com/cli): use `ollama list` on the intended server, check the exact local name/tag and `OLLAMA_HOST`, then manually run `ollama rm MODEL:TAG` only for that model. Ollama owns shared layers. Never delete hash-named blobs.
+- [Hugging Face cache CLI](https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache): use `hf cache ls --cache-dir PATH`, then `hf cache rm model/ORG/NAME --cache-dir PATH --dry-run` for an exact repo ID. Review the provider's preview and, only if intended, rerun without `--dry-run` and use the normal interactive confirmation (no `--yes`). Replace the placeholders with the actual cache path and repo ID. These are local cache commands, not Hub-repository deletion. ModelCache Lens does not run these commands or estimate their effects.
+- LM Studio: use its model manager for the selected installed model rather than editing provider directories directly.
+
+Provider-native execution is a separate future milestone, pending dedicated endpoint/identity and safety tests. No orphan or duplicate report establishes deletion safety. Use this feature only for standalone files whose ownership and dependencies you know. It is not an adversarial filesystem security boundary; stop concurrent writers, do not use untrusted/shared network storage or elevated privileges. Rename and identity failures are refused rather than falling back to copying, recursive deletion or guessed metadata.
 
 ## Usage
 

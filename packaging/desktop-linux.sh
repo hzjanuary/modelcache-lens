@@ -28,7 +28,7 @@ Priority: optional
 Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libfontconfig1, libvulkan1
 Recommends: xdg-desktop-portal, mesa-vulkan-drivers
 Homepage: https://github.com/hzjanuary/modelcache-lens
-Description: Read-only local AI model cache desktop inspector
+Description: Local AI model cache desktop inspector with opt-in cleanup
  Native Rust graphical application with explicit folder selection.
 CONTROL
 dpkg-deb --root-owner-group --build "$deb" "$out/modelcache-lens-desktop_${version}_amd64.deb"
@@ -44,7 +44,7 @@ cat > "$top/SPECS/desktop.spec" <<'SPEC'
 Name: modelcache-lens-desktop
 Version: %{mcl_version}
 Release: 1
-Summary: Read-only local AI model cache desktop inspector
+Summary: Local AI model cache desktop inspector with opt-in cleanup
 License: MIT
 URL: https://github.com/hzjanuary/modelcache-lens
 Source0: modelcache-lens-gui

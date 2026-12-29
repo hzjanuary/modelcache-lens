@@ -4,14 +4,17 @@ use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
+    dialog::DialogId,
     input::{Input, InputState},
     progress::Progress,
     sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem},
+    spinner::Spinner,
     tag::Tag,
-    ActiveTheme, StyledExt, Theme, ThemeMode,
+    ActiveTheme, StyledExt, Theme, ThemeMode, WindowExt,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use modelcache_lens::cleanup::{CleanupPlan, Quarantined};
 use modelcache_lens::{
     compare_reports, create_demo_fixture, format_bytes, load_scan_report, render_json_report,
     render_text_comparison, sanitize_for_terminal, scan_roots_with_duplicates, RootKind, RootSpec,
@@ -20,6 +23,11 @@ use modelcache_lens::{
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 const PAGE_SIZE: usize = 50;
@@ -170,9 +178,10 @@ enum Page {
     Issues,
     Sources,
     Compare,
+    Cleanup,
 }
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Self::Overview,
         Self::Files,
         Self::Duplicates,
@@ -180,6 +189,7 @@ impl Page {
         Self::Issues,
         Self::Sources,
         Self::Compare,
+        Self::Cleanup,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -190,6 +200,7 @@ impl Page {
             Self::Issues => "Issues",
             Self::Sources => "Scan sources",
             Self::Compare => "Compare reports",
+            Self::Cleanup => "Cleanup",
         }
     }
     fn icon(self) -> IconName {
@@ -201,6 +212,7 @@ impl Page {
             Self::Issues => IconName::TriangleAlert,
             Self::Sources => IconName::Folder,
             Self::Compare => IconName::Files,
+            Self::Cleanup => IconName::HardDrive,
         }
     }
 }
@@ -209,6 +221,59 @@ enum Pick {
     Root(usize),
     Before,
     After,
+    CleanupFile,
+    CleanupDestination,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupAction {
+    Quarantine,
+    Purge,
+}
+#[derive(Clone, Debug)]
+enum ConfirmationPhase {
+    Verifying,
+    Verified { not_before: Instant },
+    Working,
+    Failed(String),
+}
+struct CleanupConfirmation {
+    serial: u64,
+    action: CleanupAction,
+    phase: ConfirmationPhase,
+    dialog: Option<DialogId>,
+    cancel: Arc<AtomicBool>,
+    name: String,
+    path: String,
+    size: String,
+    destination: Option<String>,
+    target_plan: Option<CleanupPlan>,
+    target_receipt: Option<Quarantined>,
+}
+impl Drop for CleanupConfirmation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+impl CleanupConfirmation {
+    fn ready(&self, now: Instant) -> bool {
+        matches!(self.phase, ConfirmationPhase::Verified { not_before } if now >= not_before)
+    }
+    fn remaining(&self, now: Instant) -> u64 {
+        if let ConfirmationPhase::Verified { not_before } = self.phase {
+            let remaining = not_before.saturating_duration_since(now);
+            remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+        } else {
+            0
+        }
+    }
+    fn working(&self) -> bool {
+        matches!(self.phase, ConfirmationPhase::Working)
+    }
+}
+fn deliberate_confirmation(event: &ClickEvent) -> bool {
+    // Enter is never a confirmation shortcut; keyboard users can explicitly
+    // focus the ready action and activate it with Space.
+    !matches!(event, ClickEvent::Keyboard(event) if event.button == KeyboardButton::Enter)
 }
 struct Desktop {
     page: Page,
@@ -222,6 +287,14 @@ struct Desktop {
     compare_after: Option<PathBuf>,
     query: Entity<InputState>,
     offset: usize,
+    cleanup_root: Option<usize>,
+    cleanup_file: Option<PathBuf>,
+    cleanup_destination: Option<PathBuf>,
+    cleanup_plan: Option<CleanupPlan>,
+    quarantined: Option<Quarantined>,
+    confirmation: Option<CleanupConfirmation>,
+    confirmation_serial: u64,
+    cleanup_details: bool,
     demo_capture: bool,
     ui_smoke: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -233,6 +306,12 @@ impl Desktop {
             cx.notify();
         })
         .detach();
+        let owner = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, app| {
+            owner
+                .update(app, |this, cx| this.allow_window_close(cx))
+                .unwrap_or(true)
+        });
         Self {
             page: Page::Overview,
             result: None,
@@ -248,14 +327,23 @@ impl Desktop {
             compare_after: None,
             query,
             offset: 0,
+            cleanup_root: None,
+            cleanup_file: None,
+            cleanup_destination: None,
+            cleanup_plan: None,
+            quarantined: None,
+            confirmation: None,
+            confirmation_serial: 0,
+            cleanup_details: false,
             demo_capture: false,
             ui_smoke: None,
         }
     }
     fn start(&mut self, work: Work, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.pending || self.confirmation.is_some() {
             return;
         }
+        self.invalidate_cleanup();
         let comparison = matches!(work, Work::Compare { .. });
         self.pending = true;
         self.error = None;
@@ -283,12 +371,12 @@ impl Desktop {
         cx.notify();
     }
     fn pick_path(&mut self, target: Pick, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.pending || self.confirmation.is_some() {
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: !matches!(target, Pick::Root(_)),
-            directories: matches!(target, Pick::Root(_)),
+            files: !matches!(target, Pick::Root(_) | Pick::CleanupDestination),
+            directories: matches!(target, Pick::Root(_) | Pick::CleanupDestination),
             multiple: false,
             prompt: Some("Select explicit local path".into()),
         });
@@ -305,9 +393,18 @@ impl Desktop {
                                     if let Some(root) = this.inputs.get_mut(i) {
                                         root.path = path;
                                     }
+                                    this.invalidate_cleanup();
                                 }
                                 Pick::Before => this.compare_before = Some(path),
                                 Pick::After => this.compare_after = Some(path),
+                                Pick::CleanupFile => {
+                                    this.cleanup_file = Some(path);
+                                    this.cleanup_plan = None;
+                                }
+                                Pick::CleanupDestination => {
+                                    this.cleanup_destination = Some(path);
+                                    this.cleanup_plan = None;
+                                }
                             }
                         }
                     }
@@ -369,11 +466,745 @@ impl Desktop {
         cx.notify();
     }
     fn navigate(&mut self, page: Page) {
+        if self.confirmation.is_some() {
+            return;
+        }
         if self.page != page {
             self.page = page;
             self.offset = 0;
+            self.cleanup_details = false;
         }
     }
+
+    fn invalidate_cleanup(&mut self) {
+        self.cleanup_root = None;
+        self.cleanup_file = None;
+        self.cleanup_destination = None;
+        self.cleanup_plan = None;
+        self.confirmation = None;
+        self.cleanup_details = false;
+    }
+
+    fn prepare_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.pending || self.quarantined.is_some() || self.confirmation.is_some() {
+            return;
+        }
+        let (Some(root), Some(file), Some(destination)) = (
+            self.cleanup_root.and_then(|i| self.inputs.get(i)),
+            self.cleanup_file.clone(),
+            self.cleanup_destination.clone(),
+        ) else {
+            return;
+        };
+        let root = RootSpec::new(root.kind, root.path.clone());
+        let roots = root_specs(&self.inputs);
+        self.cleanup_plan = None;
+        self.error = None;
+        self.notice = None;
+        self.pending = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { CleanupPlan::prepare(&root, &file, &destination, &roots) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                match result {
+                    Ok(plan) => this.cleanup_plan = Some(plan),
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn allow_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .confirmation
+            .as_ref()
+            .is_some_and(CleanupConfirmation::working)
+        {
+            return false; // The explicit commit must finish safely.
+        }
+        self.confirmation = None; // Cancels verification and clears the deadline.
+        cx.notify();
+        true
+    }
+    fn cancel_confirmation(&mut self, serial: u64, cx: &mut Context<Self>) -> bool {
+        if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|state| state.serial == serial && state.working())
+        {
+            return false;
+        }
+        if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|state| state.serial == serial)
+        {
+            self.confirmation = None; // Drop cancels a read-only worker and invalidates countdown.
+            cx.notify();
+        }
+        true
+    }
+
+    fn open_cleanup_confirmation(
+        &mut self,
+        action: CleanupAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending || self.confirmation.is_some() {
+            return;
+        }
+        let (path, original, size, destination, plan, receipt) = match action {
+            CleanupAction::Quarantine => {
+                let Some(plan) = self.cleanup_plan.clone() else {
+                    return;
+                };
+                (
+                    display_path(plan.source()),
+                    plan.source().to_path_buf(),
+                    format_bytes(plan.bytes()),
+                    Some(display_path(plan.destination())),
+                    Some(plan),
+                    None,
+                )
+            }
+            CleanupAction::Purge => {
+                let Some(receipt) = self.quarantined.clone() else {
+                    return;
+                };
+                (
+                    display_path(receipt.path()),
+                    receipt.original().to_path_buf(),
+                    format_bytes(receipt.bytes()),
+                    None,
+                    None,
+                    Some(receipt),
+                )
+            }
+        };
+        self.confirmation_serial = self.confirmation_serial.wrapping_add(1);
+        let serial = self.confirmation_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.confirmation = Some(CleanupConfirmation {
+            serial,
+            action,
+            phase: ConfirmationPhase::Verifying,
+            dialog: None,
+            cancel: cancel.clone(),
+            name: sanitize_for_terminal(
+                &original.file_name().unwrap_or_default().to_string_lossy(),
+            ),
+            path,
+            size,
+            destination,
+            target_plan: plan.clone(),
+            target_receipt: receipt.clone(),
+        });
+        let owner = cx.weak_entity();
+        let cancel_focus = cx.focus_handle();
+        let first_focus = std::cell::Cell::new(true);
+        let dialog_id = window.open_dialog(cx, move |dialog, window, app| {
+            if first_focus.replace(false) {
+                cancel_focus.focus(window, app);
+            }
+            let Some(entity) = owner.upgrade() else {
+                return dialog;
+            };
+            let Some(state) = entity
+                .read(app)
+                .confirmation
+                .as_ref()
+                .filter(|s| s.serial == serial)
+            else {
+                return dialog;
+            };
+            let action = state.action;
+            let phase = state.phase.clone();
+            let now = app.background_executor().now();
+            let ready = state.ready(now);
+            let remaining = state.remaining(now);
+            let working = state.working();
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().font_semibold().child(state.name.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(app.theme().muted_foreground)
+                        .child(state.path.clone()),
+                )
+                .child(
+                    div()
+                        .font_semibold()
+                        .child(format!("{} · logical size", state.size)),
+                );
+            if let Some(destination) = &state.destination {
+                body = body.child(div().text_sm().child(format!("To: {destination}")));
+            }
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(if action == CleanupAction::Purge {
+                        app.theme().danger
+                    } else {
+                        app.theme().muted_foreground
+                    })
+                    .child(if action == CleanupAction::Purge {
+                        "Permanent deletion cannot be undone."
+                    } else {
+                        "Move to quarantine. You can restore it; no disk space is freed."
+                    }),
+            );
+            let status = match phase {
+                ConfirmationPhase::Verifying => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new())
+                    .child("Checking file and verifying content…"),
+                ConfirmationPhase::Verified { .. } if remaining > 0 => div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_semibold()
+                            .child(remaining.to_string()),
+                    )
+                    .child("Review this file before deleting."),
+                ConfirmationPhase::Verified { .. } => div()
+                    .text_color(app.theme().muted_foreground)
+                    .child("File verified. Choose an action."),
+                ConfirmationPhase::Working => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new())
+                    .child(if action == CleanupAction::Purge {
+                        "Revalidating and removing selected file…"
+                    } else {
+                        "Revalidating and moving to quarantine…"
+                    }),
+                ConfirmationPhase::Failed(error) => div()
+                    .text_color(app.theme().danger)
+                    .child(sanitize_for_terminal(&error)),
+            };
+            body = body.child(div().min_h(px(40.)).child(status));
+            let cancel_owner = owner.clone();
+            let action_owner = owner.clone();
+            let close_owner = owner.clone();
+            let dismiss_owner = owner.clone();
+            let mut footer = div().flex().items_center().justify_end().gap_2().child(
+                Button::new("cleanup-modal-cancel")
+                    .outline()
+                    .track_focus(&cancel_focus)
+                    .disabled(working)
+                    .label("Cancel")
+                    .on_click(move |_, window, app| {
+                        let _ = cancel_owner.update(app, |this, cx| {
+                            let id = this
+                                .confirmation
+                                .as_ref()
+                                .filter(|state| state.serial == serial)
+                                .and_then(|state| state.dialog);
+                            if this.cancel_confirmation(serial, cx) {
+                                if let Some(id) = id {
+                                    window.close_dialog_by_id(id, cx);
+                                }
+                            }
+                        });
+                    }),
+            );
+            // Keep the same action-slot dimensions while verifying/counting down;
+            // no Delete hitbox or focus handle exists until verified AND elapsed.
+            let action_slot = if ready {
+                let button = Button::new(if action == CleanupAction::Purge {
+                    "cleanup-purge-confirm"
+                } else {
+                    "cleanup-quarantine-confirm"
+                })
+                .w(px(190.))
+                .label(if action == CleanupAction::Purge {
+                    "Delete permanently"
+                } else {
+                    "Move to quarantine"
+                })
+                .on_click(move |event, window, app| {
+                    if deliberate_confirmation(event) {
+                        let _ = action_owner
+                            .update(app, |this, cx| this.commit_confirmation(serial, window, cx));
+                    }
+                });
+                div().child(if action == CleanupAction::Purge {
+                    button.danger()
+                } else {
+                    button.primary()
+                })
+            } else {
+                div().child(
+                    Button::new("cleanup-confirm-wait")
+                        .w(px(190.))
+                        .outline()
+                        .disabled(true)
+                        .label(if working {
+                            "Working…"
+                        } else if remaining > 0 {
+                            "Please wait…"
+                        } else {
+                            "Not ready"
+                        }),
+                )
+            };
+            footer = footer.child(action_slot);
+            dialog
+                .title(if action == CleanupAction::Purge {
+                    "Delete selected model?"
+                } else {
+                    "Move selected model?"
+                })
+                .w(px(610.))
+                .centered()
+                .close_button(!working)
+                .overlay_closable(!working)
+                .keyboard(!working)
+                .on_ok(|_, _, _| false) // Enter cannot submit a destructive dialog.
+                .on_cancel(move |_, _, app| {
+                    dismiss_owner
+                        .update(app, |this, cx| this.cancel_confirmation(serial, cx))
+                        .unwrap_or(true)
+                })
+                .on_close(move |_, _, app| {
+                    let _ = close_owner.update(app, |this, cx| {
+                        this.cancel_confirmation(serial, cx);
+                    });
+                })
+                .child(body)
+                .footer(footer)
+        });
+        if let Some(state) = &mut self.confirmation {
+            state.dialog = Some(dialog_id);
+        }
+        let executor = cx.background_executor().clone();
+        let task_cancel = cancel.clone();
+        let task = executor.spawn(async move {
+            if let Some(plan) = plan {
+                plan.verify(&task_cancel)
+            } else if let Some(receipt) = receipt {
+                receipt.verify(&task_cancel)
+            } else {
+                Err("No selected file.".into())
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let active = this
+                .update(cx, |this, cx| {
+                    let Some(state) = this.confirmation.as_mut().filter(|state| {
+                        state.serial == serial
+                            && matches!(state.phase, ConfirmationPhase::Verifying)
+                    }) else {
+                        return false;
+                    };
+                    state.phase = match result {
+                        Ok(()) => ConfirmationPhase::Verified {
+                            not_before: executor.now()
+                                + if action == CleanupAction::Purge {
+                                    Duration::from_secs(5)
+                                } else {
+                                    Duration::ZERO
+                                },
+                        },
+                        Err(error) => ConfirmationPhase::Failed(error),
+                    };
+                    let active = matches!(state.phase, ConfirmationPhase::Verified { .. });
+                    cx.notify();
+                    active
+                })
+                .unwrap_or(false);
+            let _ = cx.update(|window, _| window.refresh());
+            if active && action == CleanupAction::Purge {
+                for _ in 0..5 {
+                    executor.timer(Duration::from_secs(1)).await;
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            let active = this.confirmation.as_ref().is_some_and(|state| {
+                                state.serial == serial
+                                    && matches!(state.phase, ConfirmationPhase::Verified { .. })
+                            });
+                            if active {
+                                cx.notify();
+                            }
+                            active
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        return;
+                    }
+                    let _ = cx.update(|window, _| window.refresh());
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn commit_confirmation(&mut self, serial: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.pending
+            || !self
+                .confirmation
+                .as_ref()
+                .is_some_and(|state| state.serial == serial && state.ready(now))
+        {
+            return;
+        }
+        let state = self.confirmation.as_ref().unwrap();
+        let action = state.action;
+        // Bind the deliberate action to the exact preview/receipt verified by
+        // this opening, not to whatever a later UI event might have selected.
+        let plan = state.target_plan.clone().filter(|expected| {
+            self.cleanup_plan.as_ref().is_some_and(|current| {
+                current.source() == expected.source()
+                    && current.destination() == expected.destination()
+                    && current.sha256() == expected.sha256()
+            })
+        });
+        let receipt = state.target_receipt.clone().filter(|expected| {
+            self.quarantined.as_ref().is_some_and(|current| {
+                current.path() == expected.path()
+                    && current.original() == expected.original()
+                    && current.sha256() == expected.sha256()
+            })
+        });
+        if (action == CleanupAction::Quarantine && plan.is_none())
+            || (action == CleanupAction::Purge && receipt.is_none())
+        {
+            self.confirmation.as_mut().unwrap().phase =
+                ConfirmationPhase::Failed("Selection changed. Cancel and prepare again.".into());
+            cx.notify();
+            return;
+        }
+        if action == CleanupAction::Quarantine {
+            self.cleanup_plan = None;
+        }
+        self.confirmation.as_mut().unwrap().phase = ConfirmationPhase::Working;
+        self.error = None;
+        self.notice = None;
+        self.pending = true;
+        let task = cx.background_executor().spawn(async move {
+            if let Some(plan) = plan {
+                plan.quarantine().map(Some)
+            } else if let Some(receipt) = receipt {
+                receipt.purge().map(|()| None)
+            } else {
+                Err("No selected file.".into())
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let id = this.update(cx, |this, cx| {
+                this.pending = false;
+                this.result = None;
+                let id = this.confirmation.as_ref().filter(|state| state.serial == serial).and_then(|state| state.dialog);
+                this.confirmation = None;
+                match result {
+                    Ok(Some(receipt)) => {
+                        this.quarantined = Some(receipt);
+                        this.notice = Some("Moved to quarantine.".into());
+                    }
+                    Ok(None) => {
+                        this.quarantined = None;
+                        this.notice = Some("Selected quarantined file permanently removed. Rescan to inspect disk usage.".into());
+                        this.invalidate_cleanup();
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+                id
+            }).ok().flatten();
+            if let Some(id) = id { let _ = cx.update(|window, app| window.close_dialog_by_id(id, app)); }
+        }).detach();
+        window.refresh();
+        cx.notify();
+    }
+
+    fn restore_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.pending || self.confirmation.is_some() {
+            return;
+        }
+        let Some(receipt) = self.quarantined.clone() else {
+            return;
+        };
+        self.error = None;
+        self.notice = None;
+        self.pending = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { receipt.restore() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                this.result = None;
+                match result {
+                    Ok(()) => {
+                        this.quarantined = None;
+                        this.notice = Some(
+                            "Model restored to its original path. Rescan to refresh inventory."
+                                .into(),
+                        );
+                        this.invalidate_cleanup();
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cleanup(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut panel = div().flex().flex_col().gap_3();
+        let details = Button::new("cleanup-details")
+            .outline()
+            .label(if self.cleanup_details {
+                "Hide details"
+            } else {
+                "Details"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cleanup_details = !this.cleanup_details;
+                cx.notify();
+            }));
+        let busy = self.pending || self.confirmation.is_some();
+        if let Some(receipt) = &self.quarantined {
+            panel = panel.child(div().p_4().border_1().border_color(cx.theme().border).rounded_lg().flex().flex_col().gap_3()
+                .child(div().flex().items_center().justify_between().child(div().font_semibold().child(sanitize_for_terminal(&receipt.original().file_name().unwrap_or_default().to_string_lossy()))).child(Tag::info().outline().child("In quarantine")))
+                .child(div().text_sm().text_color(muted).child(display_path(receipt.path())))
+                .child(div().font_semibold().child(format!("{} · logical size", format_bytes(receipt.bytes()))))
+                .child(div().text_sm().text_color(muted).child("No disk space freed. Restore or review permanent deletion."))
+                .child(div().flex().gap_2()
+                    .child(Button::new("cleanup-restore").outline().label("Restore").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.restore_cleanup(cx))))
+                    .child(Button::new("cleanup-purge-review").danger().label("Delete…").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.open_cleanup_confirmation(CleanupAction::Purge, window, cx))))
+                    .child(details))
+                .when(self.cleanup_details, |card| card.child(div().text_sm().text_color(muted)
+                    .child(format!("Original: {}. SHA-256: {}. Recovery receipt is beside the quarantined file. After closing the app, restore manually without overwriting an existing file.", display_path(receipt.original()), receipt.sha256())))));
+            return panel;
+        }
+        if let Some(plan) = &self.cleanup_plan {
+            panel = panel.child(
+                div()
+                    .p_4()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div().font_semibold().child(sanitize_for_terminal(
+                                    &plan
+                                        .source()
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                )),
+                            )
+                            .child(Tag::success().outline().child("Preview verified")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(display_path(plan.source())),
+                    )
+                    .child(
+                        div()
+                            .font_semibold()
+                            .child(format!("{} · logical size", format_bytes(plan.bytes()))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cleanup-quarantine")
+                                    .primary()
+                                    .label("Move to quarantine…")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_cleanup_confirmation(
+                                            CleanupAction::Quarantine,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new("cleanup-preview-cancel")
+                                    .outline()
+                                    .label("Cancel preview")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cleanup_plan = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(details),
+                    )
+                    .when(self.cleanup_details, |card| {
+                        card.child(div().text_sm().text_color(muted).child(format!(
+                            "SHA-256: {}. Destination: {}",
+                            plan.sha256(),
+                            display_path(plan.destination())
+                        )))
+                    }),
+            );
+            return panel;
+        }
+        let mut roots = div().flex().flex_col().gap_2();
+        let mut any = false;
+        for (i, root) in self.inputs.iter().enumerate() {
+            if root.kind != RootKind::LlamaCpp || root.path.as_os_str().is_empty() {
+                continue;
+            }
+            any = true;
+            roots = roots.child(
+                Button::new(("cleanup-root", i))
+                    .outline()
+                    .label(display_path(&root.path))
+                    .selected(self.cleanup_root == Some(i))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cleanup_root = Some(i);
+                        this.cleanup_file = None;
+                        this.cleanup_plan = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        if !any {
+            roots = roots.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Choose a standalone llama.cpp folder in Scan sources first."),
+            );
+        }
+        panel = panel.child(
+            div()
+                .p_4()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_lg()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().font_semibold().child("Select model"))
+                .child(div().text_sm().text_color(muted).child("llama.cpp folder"))
+                .child(roots)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().text_color(muted).child("GGUF file"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("cleanup-file")
+                                        .outline()
+                                        .label("Choose file")
+                                        .disabled(busy || self.cleanup_root.is_none())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_path(Pick::CleanupFile, cx)
+                                        })),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().text_sm().child(
+                                        self.cleanup_file
+                                            .as_deref()
+                                            .map(display_path)
+                                            .unwrap_or_else(|| "No file selected".into()),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().text_color(muted).child("Quarantine folder"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("cleanup-destination")
+                                        .outline()
+                                        .label("Choose folder")
+                                        .disabled(busy || self.cleanup_root.is_none())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_path(Pick::CleanupDestination, cx)
+                                        })),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().text_sm().child(
+                                        self.cleanup_destination
+                                            .as_deref()
+                                            .map(display_path)
+                                            .unwrap_or_else(|| {
+                                                "Outside selected caches, same drive".into()
+                                            }),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("cleanup-preview")
+                                .primary()
+                                .label("Preview")
+                                .disabled(
+                                    busy || self.cleanup_root.is_none()
+                                        || self.cleanup_file.is_none()
+                                        || self.cleanup_destination.is_none(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.prepare_cleanup(cx))),
+                        )
+                        .child(details),
+                ),
+        );
+        if self.cleanup_details {
+            panel = panel.child(div().p_3().border_1().border_color(cx.theme().border).rounded_lg().text_sm().text_color(muted).child("Scans remain read-only. Cleanup supports explicitly selected standalone little-endian GGUF v2/v3; stop model activity first. Provider-owned caches are excluded: use Ollama's CLI, Hugging Face cache management, or LM Studio's model manager. See README for verification limits and provider commands."));
+        }
+        panel
+    }
+
     fn pagination(&self, count: usize, cx: &mut Context<Self>) -> Div {
         let start = self.offset.min(count);
         div()
@@ -427,6 +1258,7 @@ impl Desktop {
                         .disabled(self.pending)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.inputs[index].kind = kind;
+                            this.invalidate_cleanup();
                             cx.notify();
                         })),
                 );
@@ -472,6 +1304,7 @@ impl Desktop {
                                     .disabled(self.pending)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.inputs.remove(index);
+                                        this.invalidate_cleanup();
                                         cx.notify();
                                     })),
                             ),
@@ -707,7 +1540,7 @@ impl Desktop {
                     .flex_col()
                     .gap_3()
                     .p_3()
-                    .child(Tag::success().outline().child("Read-only"))
+                    .child(Tag::success().outline().child("Read-only scans"))
                     .child(
                         div()
                             .text_xs()
@@ -1087,7 +1920,7 @@ impl Desktop {
                 }
                 rows
             }
-            Page::Sources | Page::Compare => div(),
+            Page::Sources | Page::Compare | Page::Cleanup => div(),
         }
     }
 }
@@ -1123,37 +1956,43 @@ impl Render for Desktop {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Understand storage without modifying your models."),
+                            .child(if self.page == Page::Cleanup {
+                                "One standalone GGUF file at a time."
+                            } else {
+                                "Understand storage without modifying your models."
+                            }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("new-scan")
-                            .primary()
-                            .label("New scan")
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Sources);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("load-demo")
-                            .outline()
-                            .icon(IconName::Database)
-                            .label("Try synthetic demo")
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start(Work::Demo { quick: false }, cx)
-                            })),
-                    ),
-            );
+            .when(self.page != Page::Cleanup, |header| {
+                header.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("new-scan")
+                                .primary()
+                                .label("New scan")
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Sources);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("load-demo")
+                                .outline()
+                                .icon(IconName::Database)
+                                .label("Try synthetic demo")
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start(Work::Demo { quick: false }, cx)
+                                })),
+                        ),
+                )
+            });
         if matches!(self.result, Some(ResultView::Inventory(_)))
-            && !matches!(self.page, Page::Sources | Page::Compare)
+            && !matches!(self.page, Page::Sources | Page::Compare | Page::Cleanup)
         {
             header = header.child(
                 div()
@@ -1185,8 +2024,23 @@ impl Render for Desktop {
             .p_6()
             .overflow_y_scroll()
             .child(header);
-        if self.pending {
-            main = main.child(Tag::info().outline().child("Working…"));
+        if self.pending && self.confirmation.is_none() {
+            main = main.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new())
+                    .child(if self.page == Page::Cleanup {
+                        if self.quarantined.is_some() {
+                            "Restoring selected file…"
+                        } else {
+                            "Validating selected file…"
+                        }
+                    } else {
+                        "Working…"
+                    }),
+            );
         }
         if let Some(e) = &self.error {
             main = main.child(
@@ -1204,6 +2058,9 @@ impl Render for Desktop {
             }
             Page::Compare => {
                 main = main.child(self.comparison(cx));
+            }
+            Page::Cleanup => {
+                main = main.child(self.cleanup(cx));
             }
             _ => {
                 if let Some(ResultView::Inventory(inv)) = &self.result {
@@ -1244,7 +2101,7 @@ impl Render for Desktop {
     feature = "desktop-capture",
     any(target_os = "linux", target_os = "macos")
 ))]
-fn capture(out: &std::path::Path, motion: bool) -> gpui_kit::Result<()> {
+fn capture(out: &std::path::Path, motion: bool, cleanup_motion: bool) -> gpui_kit::Result<()> {
     use gpui_kit::test::TestWindowExt;
     use std::future::Future as _;
     let mut cx = HeadlessAppContext::with_platform(
@@ -1376,6 +2233,173 @@ fn capture(out: &std::path::Path, motion: bool) -> gpui_kit::Result<()> {
         }
         return Ok(());
     }
+    if cleanup_motion {
+        // Headless file dialogs are unavailable: seed only the synthetic path
+        // choices, then drive every visible action through actual GPUI clicks.
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().canonicalize()?;
+        let models = base.join("standalone");
+        let recovery = base.join("recovery");
+        std::fs::create_dir(&models)?;
+        std::fs::create_dir(&recovery)?;
+        let selected = models.join("synthetic-model.gguf");
+        let untouched = models.join("unselected-model.gguf");
+        let payload = modelcache_lens::cleanup::SYNTHETIC_GGUF;
+        std::fs::write(&selected, payload)?;
+        std::fs::write(&untouched, payload)?;
+        cx.update_window(handle, |_, window, cx| {
+            window.click(
+                ElementId::NamedChild(
+                    std::sync::Arc::new(Page::Cleanup.name().into()),
+                    "0-0".into(),
+                ),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            entity.update(cx, |this, cx| {
+                this.inputs = vec![RootInput {
+                    kind: RootKind::LlamaCpp,
+                    path: models,
+                }];
+                this.cleanup_root = Some(0);
+                this.cleanup_file = Some(selected.clone());
+                this.cleanup_destination = Some(recovery);
+                cx.notify();
+            });
+        });
+        let mut manifest = std::fs::File::create(out.join("motion.csv"))?;
+        let mut frame = 0usize;
+        let mut cursor = point(px(110.), px(400.));
+        // Use the existing 288-frame / 24 fps encoder contract. Each pointer
+        // location is dispatched to GPUI and every still is a native render.
+        macro_rules! shot {
+            ($hold:expr, $click:expr) => {{
+                cx.update_window(handle, |_, window, cx| {
+                    window.simulate_mouse_move(cursor, cx);
+                    window.render_frame(cx);
+                })
+                .unwrap();
+                let name = format!("frame-{frame:03}.png");
+                cx.capture_screenshot(handle)?.save(out.join(&name))?;
+                writeln!(
+                    manifest,
+                    "{name},{},{},{},{}",
+                    cursor.x.as_f32(),
+                    cursor.y.as_f32(),
+                    $hold,
+                    $click
+                )?;
+                frame += 1;
+            }};
+        }
+        macro_rules! settle {
+            () => {{
+                cx.run_until_parked();
+                cx.advance_clock(Duration::from_millis(300));
+                cx.run_until_parked();
+                cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+            }};
+        }
+        macro_rules! motion_click {
+            ($id:expr, $busy:expr, $hold:expr) => {{
+                let target = cx
+                    .update_window(handle, |_, window, _| window.find($id).bounds().center())
+                    .unwrap();
+                let start = cursor;
+                for step in 1..=6 {
+                    let t = step as f32 / 6.;
+                    let ease = t * t * (3. - 2. * t);
+                    cursor = point(
+                        px(start.x.as_f32() + (target.x.as_f32() - start.x.as_f32()) * ease),
+                        px(start.y.as_f32() + (target.y.as_f32() - start.y.as_f32()) * ease),
+                    );
+                    shot!(1, 0);
+                }
+                cx.update_window(handle, |_, window, cx| window.click($id, cx))
+                    .unwrap();
+                cursor = target;
+                if $busy > 0 {
+                    shot!($busy, 1);
+                }
+                settle!();
+                shot!($hold, if $busy > 0 { 0 } else { 1 });
+            }};
+        }
+        shot!(16, 0);
+        motion_click!("cleanup-preview", 8, 12);
+        assert!(cx.update(|cx| entity.read(cx).cleanup_plan.is_some()));
+        assert_eq!(std::fs::read(&selected)?, payload);
+        motion_click!("cleanup-quarantine", 8, 10);
+        assert!(selected.exists(), "opening the popup must not move data");
+        motion_click!("cleanup-quarantine-confirm", 8, 16);
+        assert!(!selected.exists());
+        let stored = cx.update(|cx| {
+            entity
+                .read(cx)
+                .quarantined
+                .as_ref()
+                .expect("synthetic receipt")
+                .path()
+                .to_path_buf()
+        });
+        assert_eq!(std::fs::read(&stored)?, payload);
+        motion_click!("cleanup-purge-review", 8, 24);
+        assert_eq!(
+            cx.update(|cx| entity
+                .read(cx)
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .remaining(cx.background_executor().now())),
+            5
+        );
+        // Headless virtual monotonic time is the GPUI test clock, not a
+        // production bypass. Render each actual countdown state, one second
+        // apart; the delete control must be absent until the deadline.
+        for remaining in (1..=4).rev() {
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| entity
+                    .read(cx)
+                    .confirmation
+                    .as_ref()
+                    .unwrap()
+                    .remaining(cx.background_executor().now())),
+                remaining
+            );
+            shot!(24, 0);
+        }
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| entity
+            .read(cx)
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .ready(cx.background_executor().now())));
+        assert_eq!(
+            std::fs::read(&stored)?,
+            payload,
+            "countdown expiry never deletes"
+        );
+        shot!(8, 0);
+        motion_click!("cleanup-modal-cancel", 0, 18);
+        assert!(cx.update(|cx| entity.read(cx).confirmation.is_none()));
+        assert_eq!(std::fs::read(&stored)?, payload);
+        motion_click!("cleanup-restore", 0, 20);
+        assert!(cx.update(|cx| entity.read(cx).quarantined.is_none()));
+        assert_eq!(std::fs::read(&selected)?, payload);
+        assert_eq!(std::fs::read(&untouched)?, payload);
+        assert!(!stored.exists());
+        assert_eq!(frame, 52);
+        println!("Verified native popup choices, five countdown states, cancelled deletion, restore, and untouched neighbor.");
+        return Ok(());
+    }
     for (page, file) in [
         (Page::Files, "files"),
         (Page::Duplicates, "duplicates"),
@@ -1383,6 +2407,7 @@ fn capture(out: &std::path::Path, motion: bool) -> gpui_kit::Result<()> {
         (Page::Issues, "issues"),
         (Page::Sources, "sources"),
         (Page::Compare, "compare"),
+        (Page::Cleanup, "cleanup"),
     ] {
         cx.update_window(handle, |_, window, cx| {
             window.click(
@@ -1400,13 +2425,274 @@ fn capture(out: &std::path::Path, motion: bool) -> gpui_kit::Result<()> {
         cx.capture_screenshot(handle)?
             .save(out.join(format!("gpui-{file}.png")))?;
     }
+    // The capture-only workflow uses exclusively synthetic files. Configure
+    // paths directly because a headless UI has no native file-picker dialog,
+    // then dispatch actual GPUI clicks through the cleanup controls.
+    let fixture = tempfile::tempdir()?;
+    let base = fixture.path().canonicalize()?;
+    let models = base.join("standalone");
+    let recovery = base.join("recovery");
+    std::fs::create_dir(&models)?;
+    std::fs::create_dir(&recovery)?;
+    let selected = models.join("synthetic-model.gguf");
+    let untouched = models.join("unselected-model.gguf");
+    let wrong = models.join("not-a-model.txt");
+    let payload = modelcache_lens::cleanup::SYNTHETIC_GGUF;
+    std::fs::write(&selected, payload)?;
+    std::fs::write(&untouched, payload)?;
+    std::fs::write(&wrong, b"synthetic invalid selection")?;
+    cx.update(|cx| {
+        entity.update(cx, |this, cx| {
+            this.inputs = vec![RootInput {
+                kind: RootKind::LlamaCpp,
+                path: models,
+            }];
+            this.cleanup_root = Some(0);
+            this.cleanup_file = Some(wrong.clone());
+            this.cleanup_destination = Some(recovery);
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cleanup-preview", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| entity.read(cx).cleanup_plan.is_none() && entity.read(cx).error.is_some())
+    );
+    assert_eq!(std::fs::read(&wrong)?, b"synthetic invalid selection");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-cleanup-error.png"))?;
+    cx.update(|cx| {
+        entity.update(cx, |this, cx| {
+            this.cleanup_file = Some(selected.clone());
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("cleanup-preview", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| entity.read(cx).cleanup_plan.is_some() && entity.read(cx).error.is_none())
+    );
+    assert_eq!(std::fs::read(&selected)?, payload);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-cleanup-preview.png"))?;
+    macro_rules! settle {
+        () => {{
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }};
+    }
+    macro_rules! click {
+        ($id:expr) => {{
+            cx.update_window(handle, |_, window, cx| window.click($id, cx))
+                .unwrap();
+            settle!();
+        }};
+    }
+    // A stale file between preview and popup verification fails closed.
+    std::fs::write(&selected, b"changed synthetic selection")?;
+    click!("cleanup-quarantine");
+    assert!(cx.update(|cx| matches!(
+        entity.read(cx).confirmation.as_ref().unwrap().phase,
+        ConfirmationPhase::Failed(_)
+    )));
+    assert_eq!(std::fs::read(&selected)?, b"changed synthetic selection");
+    click!("cleanup-modal-cancel");
+    assert!(cx.update(|cx| entity.read(cx).confirmation.is_none()));
+    std::fs::write(&selected, payload)?;
+    click!("cleanup-preview-cancel");
+    click!("cleanup-preview");
+    click!("cleanup-quarantine");
+    assert!(selected.exists());
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-cleanup-quarantine-popup.png"))?;
+    // Deliberately cancel an otherwise ready quarantine, then reopen and confirm.
+    click!("cleanup-modal-cancel");
+    assert!(selected.exists() && cx.update(|cx| entity.read(cx).confirmation.is_none()));
+    click!("cleanup-quarantine");
+    click!("cleanup-quarantine-confirm");
+    assert!(!selected.exists());
+    let stored = cx.update(|cx| {
+        entity
+            .read(cx)
+            .quarantined
+            .as_ref()
+            .expect("synthetic receipt")
+            .path()
+            .to_path_buf()
+    });
+    assert_eq!(std::fs::read(&stored)?, payload);
+    // Cancel/dismiss during countdown, then reopen. Old timers must not arm the new dialog.
+    click!("cleanup-purge-review");
+    let first_serial = cx.update(|cx| entity.read(cx).confirmation.as_ref().unwrap().serial);
+    assert_eq!(
+        cx.update(|cx| entity
+            .read(cx)
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .remaining(cx.background_executor().now())),
+        5
+    );
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("cleanup-purge-confirm").is_none());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    settle!();
+    assert!(cx.update(|cx| entity.read(cx).confirmation.is_none()));
+    assert_eq!(std::fs::read(&stored)?, payload);
+    click!("cleanup-purge-review");
+    // Exercise the same callback registered for the OS window-close request.
+    // Keep this synthetic window alive to test subsequent openings.
+    cx.update_window(handle, |_, window, app| {
+        entity.update(app, |this, cx| {
+            let id = this
+                .confirmation
+                .as_ref()
+                .and_then(|state| state.dialog)
+                .unwrap();
+            assert!(this.allow_window_close(cx));
+            window.close_dialog_by_id(id, cx);
+        });
+    })
+    .unwrap();
+    settle!();
+    assert!(cx.update(|cx| entity.read(cx).confirmation.is_none()));
+    assert_eq!(std::fs::read(&stored)?, payload);
+    click!("cleanup-purge-review");
+    assert!(cx.update(|cx| entity.read(cx).confirmation.as_ref().unwrap().serial != first_serial));
+    assert_eq!(
+        cx.update(|cx| entity
+            .read(cx)
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .remaining(cx.background_executor().now())),
+        5
+    );
+    // A repeated open cannot replace the current serial or bypass the clock.
+    cx.update_window(handle, |_, window, app| {
+        entity.update(app, |this, cx| {
+            this.open_cleanup_confirmation(CleanupAction::Purge, window, cx)
+        });
+    })
+    .unwrap();
+    let current_serial = cx.update(|cx| entity.read(cx).confirmation.as_ref().unwrap().serial);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("cleanup-purge-confirm").is_none());
+        window.click("cleanup-confirm-wait", cx);
+        window.click("cleanup-confirm-wait", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| entity.read(cx).confirmation.as_ref().unwrap().serial),
+        current_serial
+    );
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-cleanup-countdown.png"))?;
+    for remaining in (0..=4).rev() {
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("cleanup-purge-confirm").is_some(),
+                remaining == 0
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| entity
+                .read(cx)
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .remaining(cx.background_executor().now())),
+            remaining
+        );
+        assert_eq!(std::fs::read(&stored)?, payload);
+    }
+    cx.capture_screenshot(handle)?
+        .save(out.join("gpui-cleanup-confirmation.png"))?;
+    // Enter cannot activate Delete, even after the deadline; it may safely cancel.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        window.press("enter", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle!();
+    assert_eq!(std::fs::read(&stored)?, payload);
+    if cx.update(|cx| entity.read(cx).confirmation.is_some()) {
+        click!("cleanup-modal-cancel");
+    }
+    assert!(cx.update(|cx| entity.read(cx).confirmation.is_none()));
+    click!("cleanup-restore");
+    assert!(cx.update(|cx| entity.read(cx).quarantined.is_none()));
+    assert_eq!(std::fs::read(&selected)?, payload);
+    assert_eq!(std::fs::read(&untouched)?, payload);
+    assert!(!stored.exists());
+    // Separate synthetic-only test (not in the motion demo): a deliberate
+    // ready click really removes exactly the selected quarantined object.
+    cx.update(|cx| {
+        entity.update(cx, |this, cx| {
+            this.cleanup_root = Some(0);
+            this.cleanup_file = Some(selected.clone());
+            this.cleanup_destination = Some(base.join("recovery"));
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    click!("cleanup-preview");
+    click!("cleanup-quarantine");
+    click!("cleanup-quarantine-confirm");
+    let last_stored = cx.update(|cx| {
+        entity
+            .read(cx)
+            .quarantined
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf()
+    });
+    click!("cleanup-purge-review");
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(last_stored.exists());
+    click!("cleanup-purge-confirm");
+    assert!(!last_stored.exists() && !selected.exists());
+    assert_eq!(std::fs::read(&untouched)?, payload);
+    assert!(cx.update(
+        |cx| entity.read(cx).confirmation.is_none() && entity.read(cx).quarantined.is_none()
+    ));
+    println!("Verified stale modal, cancelled move, Escape, repeated clicks, reset countdown, held Enter, restore, and explicit synthetic purge.");
     Ok(())
 }
 #[derive(Parser)]
 #[command(
     name = "modelcache-lens-gui",
     version,
-    about = "Read-only desktop cache inspector"
+    about = "Read-only cache inspector with opt-in standalone GGUF cleanup"
 )]
 struct Args {
     #[arg(long)]
@@ -1429,6 +2715,12 @@ struct Args {
     ))]
     #[arg(long, hide = true)]
     capture_motion: Option<PathBuf>,
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[arg(long, hide = true)]
+    capture_cleanup_motion: Option<PathBuf>,
 }
 fn main() -> gpui_kit::Result<()> {
     let args = Args::parse();
@@ -1448,14 +2740,21 @@ fn main() -> gpui_kit::Result<()> {
         any(target_os = "linux", target_os = "macos")
     ))]
     if let Some(out) = args.capture {
-        return capture(&out, false);
+        return capture(&out, false, false);
     }
     #[cfg(all(
         feature = "desktop-capture",
         any(target_os = "linux", target_os = "macos")
     ))]
     if let Some(out) = args.capture_motion {
-        return capture(&out, true);
+        return capture(&out, true, false);
+    }
+    #[cfg(all(
+        feature = "desktop-capture",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if let Some(out) = args.capture_cleanup_motion {
+        return capture(&out, false, true);
     }
     let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result = completed.clone();
@@ -1501,6 +2800,36 @@ fn main() -> gpui_kit::Result<()> {
 mod tests {
     use super::*;
 
+    #[::core::prelude::v1::test]
+    fn confirmation_requires_verified_monotonic_deadline_and_deliberate_input() {
+        let now = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = CleanupConfirmation {
+            serial: 1,
+            action: CleanupAction::Purge,
+            phase: ConfirmationPhase::Verifying,
+            dialog: None,
+            cancel: cancel.clone(),
+            name: "synthetic".into(),
+            path: "synthetic.gguf".into(),
+            size: "100 B".into(),
+            destination: None,
+            target_plan: None,
+            target_receipt: None,
+        };
+        assert!(!state.ready(now + Duration::from_secs(99)));
+        state.phase = ConfirmationPhase::Verified {
+            not_before: now + Duration::from_secs(5),
+        };
+        assert_eq!(state.remaining(now), 5);
+        assert!(!state.ready(now + Duration::from_millis(4999)));
+        assert!(state.ready(now + Duration::from_secs(5)));
+        assert!(!deliberate_confirmation(&ClickEvent::default()));
+        state.phase = ConfirmationPhase::Working;
+        assert!(!state.ready(now + Duration::from_secs(99)));
+        drop(state);
+        assert!(cancel.load(Ordering::Acquire));
+    }
     #[::core::prelude::v1::test]
     fn no_automatic_roots_or_scan() {
         assert!(root_specs(&[RootInput {
