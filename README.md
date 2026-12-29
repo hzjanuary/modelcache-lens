@@ -1,7 +1,7 @@
 # ModelCache Lens
 
-ModelCache Lens is a Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches. Scanning and comparison remain read-only; the desktop has a separate opt-in cleanup workflow for explicitly selected standalone GGUF files.
-It inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying cache files. Explicit desktop report exports create a new JSON file outside selected caches.
+ModelCache Lens is a Rust CLI, Ratatui TUI and native desktop inspector for local AI model caches. Scanning, comparison and TUI remain read-only; desktop and CLI offer a separate opt-in cleanup workflow for one explicitly selected standalone GGUF file.
+Inventory inspects explicitly supplied cache directories without scanning home directories, making network calls, collecting telemetry, or modifying cache files. Explicit desktop report exports create a new JSON file outside selected caches.
 
 ### Desktop preview
 
@@ -21,7 +21,7 @@ It inspects explicitly supplied cache directories without scanning home director
 | --- | --- | --- |
 | Desktop | Folder selection, visual inventory, duplicate groups and saved comparisons | Open ModelCache Lens, or `modelcache-lens-gui` |
 | TUI | Keyboard-driven dashboard in a terminal | `modelcache-lens demo --tui` |
-| CLI | Scripting, JSON reports, CI and automation | `modelcache-lens scan --help` |
+| CLI | Scripting, JSON reports, CI, and explicit interactive GGUF cleanup | `modelcache-lens scan --help` or `modelcache-lens cleanup --help` |
 
 The desktop is a native Rust application built with [GPUI Kit](https://github.com/longbridge/gpui-kit), not a browser or WebView. It uses the same read-only scanner and report schema as the CLI/TUI. The optional `desktop` feature keeps terminal-only builds lightweight.
 
@@ -57,7 +57,7 @@ The desktop is a native Rust application built with [GPUI Kit](https://github.co
 
 ### Desktop app
 
-Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). Desktop was introduced in v0.4.0; v0.3.0 only includes CLI/TUI. The separate opt-in Cleanup tab is new in v0.5.0.
+Download the appropriate desktop package from [GitHub Releases](https://github.com/hzjanuary/modelcache-lens/releases). Desktop was introduced in v0.4.0; the separate opt-in desktop Cleanup tab arrived in v0.5.0. Interactive CLI cleanup requires v0.6.0 or a build from this source.
 
 | Platform | Desktop download |
 | --- | --- |
@@ -75,18 +75,18 @@ Install only the terminal binary (no desktop dependencies, no sudo). Review the 
 Linux / macOS:
 
 ```sh
-curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.5.0/install.sh -o install-modelcache-lens.sh
+curl -fsSL https://github.com/hzjanuary/modelcache-lens/releases/latest/download/install.sh -o install-modelcache-lens.sh
 sh install-modelcache-lens.sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/download/v0.5.0/install.ps1 -o install-modelcache-lens.ps1
+curl.exe -fsSL https://github.com/hzjanuary/modelcache-lens/releases/latest/download/install.ps1 -o install-modelcache-lens.ps1
 .\install-modelcache-lens.ps1
 ```
 
-The v0.5.0 URLs become available once that release is published. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
+The latest release installer selects its own pinned version and checks its hash. CLI cleanup requires v0.6.0; if the latest published release is older, build from source. If needed, add the printed install directory to your user PATH. Run `modelcache-lens --version` and `modelcache-lens demo --tui`. Remove the installed binary to uninstall. No cache files are touched during installation.
 
 ## Install from source
 
@@ -119,7 +119,7 @@ The desktop does not automatically locate caches, delete models or recommend saf
 
 ### Explicit desktop cleanup (standalone GGUF only)
 
-The **Cleanup** tab is separate from inventory and does not accept imported reports or automatically select duplicate candidates. CLI/TUI continue to be read-only.
+The **Cleanup** tab is separate from inventory and does not accept imported reports or automatically select duplicate candidates. TUI, scan and compare continue to be read-only.
 
 1. Stop model servers, downloads and other applications accessing the files. Configure a standalone **llama.cpp** directory in **Scan sources**.
 2. In **Cleanup**, choose exactly one .gguf file and an existing directory outside all configured cache roots, on the same filesystem.
@@ -138,6 +138,27 @@ Cleanup excludes Hugging Face snapshots, Xet/shared blobs, Ollama manifests/laye
 Provider-native execution is a separate future milestone, pending dedicated endpoint/identity and safety tests. No orphan or duplicate report establishes deletion safety. Use this feature only for standalone files whose ownership and dependencies you know. It is not an adversarial filesystem security boundary; stop concurrent writers, do not use untrusted/shared network storage or elevated privileges. Rename and identity failures are refused rather than falling back to copying, recursive deletion or guessed metadata.
 
 ## Usage
+
+### CLI cleanup (v0.6.0, standalone GGUF only)
+
+The cleanup command uses the same checked single-file engine as desktop. It defaults to a read-only preview; no imported scan report can authorize modification. Use absolute paths, one explicit standalone llama.cpp root, an exact non-sharded GGUF, and an existing same-filesystem quarantine directory outside all configured cache roots.
+
+```bash
+# Read-only: verify eligibility, canonical paths, logical bytes and SHA-256.
+modelcache-lens cleanup --root llamacpp=/path/to/standalone/models \
+  --file /path/to/standalone/models/example.gguf \
+  --quarantine-dir /path/to/recovery
+# Stop model activity first. Explicitly start a terminal-only cleanup session.
+modelcache-lens cleanup --root llamacpp=/path/to/standalone/models \
+  --file /path/to/standalone/models/example.gguf \
+  --quarantine-dir /path/to/recovery --interactive
+```
+
+Use repeatable `--other-root KIND=ABSOLUTE_PATH` for any additional configured cache roots, so the quarantine destination cannot overlap them. Do not use broad or provider-managed roots.
+
+In interactive mode, read the preview, type **QUARANTINE** to move the exact file without overwriting, then choose **R** (restore), **D** (review permanent deletion), or **K** (keep it quarantined). Restore requires typing **RESTORE**. Deletion requires revalidation, a cancellable five-second countdown, then typing **DELETE** at a separate fresh prompt. Escape or Ctrl+C cancels at prompts/countdown. Input during the countdown never authorizes deletion. Non-interactive input/output is refused for mutations; there is no unattended confirmation flag. Once a filesystem action begins, wait for its result.
+
+Quarantine does not free space and is not an automatic deletion recommendation. The recovery receipt stays beside the file. If the process exits while the file is quarantined, recover manually from the receipt without overwriting an existing model; the CLI does not import receipts as deletion authority. The same provider, symlink/reparse, hardlink, GGUF header/metadata, identity and content checks and limitations described in desktop cleanup apply.
 
 ### Scan and print a text report
 

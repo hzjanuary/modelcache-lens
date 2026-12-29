@@ -1,3 +1,5 @@
+mod cli_cleanup;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -12,7 +14,7 @@ use modelcache_lens::{
 #[command(
     name = "modelcache-lens",
     version,
-    about = "Read-only CLI/TUI inspector for local AI model caches (no home scan, no telemetry)"
+    about = "Local AI cache inspector with read-only scans and opt-in interactive GGUF cleanup"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -67,6 +69,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Preview one standalone GGUF; optionally open an explicitly confirmed cleanup session.
+    Cleanup {
+        /// Explicit standalone root (must be llamacpp=ABSOLUTE_PATH).
+        #[arg(long, value_name = "KIND=PATH")]
+        root: RootSpec,
+        /// Exact absolute path to the selected non-sharded GGUF file.
+        #[arg(long, value_name = "ABSOLUTE_PATH")]
+        file: PathBuf,
+        /// An existing directory on the same filesystem, outside every configured cache.
+        #[arg(long = "quarantine-dir", value_name = "ABSOLUTE_PATH")]
+        quarantine_dir: PathBuf,
+        /// Additional configured cache roots to exclude (repeatable).
+        #[arg(long = "other-root", value_name = "KIND=PATH")]
+        other_roots: Vec<RootSpec>,
+        /// Explicitly open a terminal-only cleanup session. Without this flag, preview only.
+        #[arg(long)]
+        interactive: bool,
+    },
     /// Run against an ephemeral synthetic fixture cleaned up automatically on exit.
     Demo {
         /// Emit deterministic machine-readable JSON.
@@ -81,7 +101,10 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(err) = dispatch(cli) {
-        eprintln!("error: {err}");
+        eprintln!(
+            "error: {}",
+            modelcache_lens::sanitize_for_terminal(&err.to_string())
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -129,6 +152,31 @@ fn dispatch(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", render_json_comparison(&comparison)?);
             } else {
                 print!("{}", render_text_comparison(&comparison));
+            }
+        }
+        Command::Cleanup {
+            root,
+            file,
+            quarantine_dir,
+            other_roots,
+            interactive,
+        } => {
+            if interactive {
+                cli_cleanup::require_terminal()?;
+            }
+            let mut roots = vec![root.clone()];
+            roots.extend(other_roots);
+            let plan = modelcache_lens::cleanup::CleanupPlan::prepare(
+                &root,
+                &file,
+                &quarantine_dir,
+                &roots,
+            )?;
+            if interactive {
+                cli_cleanup::run(plan)?;
+            } else {
+                print!("{}", cli_cleanup::preview(&plan));
+                println!("Preview only. No files changed. Use --interactive to review a cleanup session.");
             }
         }
         Command::Demo { json, tui } => {

@@ -1,9 +1,9 @@
 [package]
 name = "modelcache-lens"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
-description = "CLI, TUI and desktop inspector for local AI model caches with opt-in desktop cleanup"
+description = "CLI, TUI and desktop inspector for local AI model caches with opt-in desktop and CLI cleanup"
 default-run = "modelcache-lens"
 readme = "README.md"
 
