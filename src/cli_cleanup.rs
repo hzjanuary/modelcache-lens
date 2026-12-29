@@ -159,8 +159,8 @@ fn output(s: &str) -> io::Result<()> {
     out.flush()
 }
 
-// Read only direct key presses (no pasted strings). This is a confirmation
-// barrier, not an authentication boundary; never accept input from a pipe.
+// Read terminal key events, not line-buffered stdin. This is an interactive
+// confirmation barrier, not an authentication or physical-keystroke guarantee.
 fn prompt_line(prompt: &str) -> Result<Option<String>> {
     let _raw = RawMode::enter()?;
     if !clear_input()? {
@@ -306,8 +306,12 @@ mod tests {
     }
     fn fixture() -> (TempDir, PathBuf, PathBuf, CleanupPlan) {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("standalone");
-        let quarantine = temp.path().join("recovery");
+        // macOS may expose its temporary directory through a system symlink.
+        // Match the cleanup engine fixtures: resolve only this newly created
+        // test directory, then keep the production path validation unchanged.
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("standalone");
+        let quarantine = base.join("recovery");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&quarantine).unwrap();
         let file = root.join("example.gguf");
