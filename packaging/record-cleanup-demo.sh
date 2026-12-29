@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Native GPUI cleanup demo: entirely synthetic files and actual dispatched input.
 # Optional MP4 reuses the same annotated native frames. The original desktop
-# demo recorder and 288-frame encoder contract remain unchanged.
+# demo recorder and default 288-frame encoder contract remain unchanged.
+# Cleanup uses a 408-frame reading-pace profile (17 seconds at 24 fps).
 set -euo pipefail
 [[ $# == 2 || $# == 3 ]] || { echo 'Usage: record-cleanup-demo.sh CAPTURE_ENABLED_BINARY OUTPUT.gif [OUTPUT.mp4]' >&2; exit 2; }
 binary=$(realpath "$1")
@@ -13,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 export XDG_RUNTIME_DIR="$work/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 WGPU_BACKEND=vulkan timeout 240s "$binary" --capture-cleanup-motion "$work/native"
-python3 "$repo/packaging/encode-gpui-demo.py" "$work/native" "$work/frames"
+python3 "$repo/packaging/encode-gpui-demo.py" "$work/native" "$work/frames" --cleanup
 ffmpeg -hide_banner -loglevel error -y -framerate 24 -i "$work/frames/%04d.png" \
   -filter_complex "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a" \
   -loop 0 "$out"
