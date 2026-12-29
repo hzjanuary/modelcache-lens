@@ -1,12 +1,20 @@
-## ModelCache Lens 0.4.0
+## ModelCache Lens 0.5.0
 
-ModelCache Lens now offers an optional **native Rust desktop application built with GPUI Kit** alongside the lightweight CLI and Ratatui TUI. Choose providers and explicit cache folders using native dialogs, run metadata-only or exact SHA-256 scans without blocking the window, and explore root allocation, searchable largest files, duplicate groups, references and issues. Switch between dark and light themes. Save a new JSON report outside selected cache folders or compare two saved reports offline.
+### New: explicit desktop cleanup for standalone GGUF
 
-All three interfaces share the same read-only scanning engine and report schema. Unavailable allocation and unchecked duplicate detection are not zero; duplicated known-object upper bounds are not reclaimable disk space. No models are deleted, modified or downloaded. Reports contain local filesystem paths.
+The GPUI Kit desktop application now includes a separate **Cleanup** tab alongside the existing read-only inventory, duplicate and reference views.
+
+- Select one standalone, non-sharded GGUF model in an explicitly configured llama.cpp folder. Preview the exact canonical path and logical size before moving anything; Details reveals SHA-256 and the same-filesystem quarantine destination.
+- A native popup revalidates and explicitly confirms a no-overwrite move into a unique quarantine folder with a recovery receipt. Restore without overwriting another file, or open a separate deletion popup, verify the file, wait through a cancellable five-second countdown, then explicitly confirm irreversible removal. Countdown expiry never deletes anything.
+- Bounded little-endian GGUF v2/v3 metadata, root, identity and link checks reject malformed/unsupported headers, renamed shards, shared or linked files, stale selections and changed objects. This is not a complete tensor decoder or dependency detector.
+
+**Quarantine does not reclaim disk space.** Permanent removal requires a separate action, and logical bytes are not a disk-savings estimate. Stop model-server/download activity before standalone cleanup. The application keeps a recovery receipt after closing; in-app restore/purge controls apply to the current session, and the receipt enables manual recovery afterwards without overwriting an existing model.
+
+The scanner, comparison, CLI and TUI remain read-only. ModelCache Lens does not automatically choose cleanup candidates or delete Ollama layers, Hugging Face snapshots/Xet/shared blobs, LM Studio managed caches, manifests or other provider-owned data. The app and README point to each provider's native model-management tools instead.
 
 ### Choose an interface
 
-- Download the desktop EXE, DMG, DEB or RPM for your platform.
-- Install the standalone CLI/TUI with the curl-based installer in the README. No desktop dependencies or manual CLI package installation are needed.
+- Download the native GPUI Kit desktop EXE, DMG, DEB or RPM for your platform.
+- Install the lightweight, still read-only CLI/TUI using the checksum-verified curl-based installer in the README. No desktop dependencies or manual CLI package download are needed.
 
-Verify SHA256SUMS for integrity. The desktop app is unsigned or ad-hoc signed, not notarized. Linux requires compatible graphics drivers and a desktop portal. Neither installer scans or modifies existing model caches.
+Verify SHA256SUMS for integrity. Desktop packages are unsigned or ad-hoc signed, not notarized. Linux requires compatible graphics drivers and a desktop portal. Neither installer scans or modifies existing model caches.

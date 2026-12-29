@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$Version = "0.4.0"
+$Version = "0.5.0"
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) { throw "Unsupported architecture. Build from source." }
 $Asset = "modelcache-lens-cli-$Version-windows-x86_64.exe"
 $Base = "https://github.com/hzjanuary/modelcache-lens/releases/download/v$Version"

@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Install the lightweight CLI/TUI only, without elevated privileges.
 set -eu
-version=0.4.0
+version=0.5.0
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64) platform=linux-x86_64 ;;
   Darwin:arm64) platform=macos-arm64 ;;

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=ModelCache Lens
-Comment=Read-only local AI model cache inspector
+Comment=Local AI model cache inspector with opt-in cleanup
 Exec=modelcache-lens-gui
 Icon=modelcache-lens
 Terminal=false
