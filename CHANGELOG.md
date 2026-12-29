@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+- Add opt-in terminal-only cleanup for one explicitly selected standalone GGUF, sharing the desktop safety engine. Read-only preview by default; separately typed quarantine, restore and permanent-delete confirmation, cancellable five-second countdown, no unattended mode and no receipt import.
+- Keep both native desktop GIFs and document CLI cleanup, release installation and recovery semantics. Scanning, compare and TUI remain read-only.
+
 ## 0.5.0
 
 - Add a separate opt-in desktop cleanup preview for one explicitly chosen standalone non-sharded GGUF file, with SHA-256, identity, root and link checks. Reject malformed or unsupported bounded GGUF headers/metadata and shard metadata even in renamed files.

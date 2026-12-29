@@ -1,20 +1,13 @@
-## ModelCache Lens 0.5.0
+## ModelCache Lens 0.6.0
 
-### New: explicit desktop cleanup for standalone GGUF
+### Interactive CLI cleanup for standalone GGUF
 
-The GPUI Kit desktop application now includes a separate **Cleanup** tab alongside the existing read-only inventory, duplicate and reference views.
+The existing GPUI desktop cleanup workflow is now available in the lightweight terminal binary. `modelcache-lens cleanup` defaults to a read-only preview of an explicitly selected standalone non-sharded GGUF. Add `--interactive` to review and confirm a same-filesystem quarantine move. The CLI refuses non-terminal mutation sessions, imported receipts, automatic selections and unattended confirmation.
 
-- Select one standalone, non-sharded GGUF model in an explicitly configured llama.cpp folder. Preview the exact canonical path and logical size before moving anything; Details reveals SHA-256 and the same-filesystem quarantine destination.
-- A native popup revalidates and explicitly confirms a no-overwrite move into a unique quarantine folder with a recovery receipt. Restore without overwriting another file, or open a separate deletion popup, verify the file, wait through a cancellable five-second countdown, then explicitly confirm irreversible removal. Countdown expiry never deletes anything.
-- Bounded little-endian GGUF v2/v3 metadata, root, identity and link checks reject malformed/unsupported headers, renamed shards, shared or linked files, stale selections and changed objects. This is not a complete tensor decoder or dependency detector.
+- Explicitly confirm the move, then choose keep, restore without overwrite, or review permanent removal of the exact quarantined object.
+- Permanent removal independently verifies the file, waits through a cancellable five-second countdown and requires a fresh typed confirmation. No deletion on expiry alone.
+- Same core root, identity, symlink/reparse, hardlink, SHA-256 and bounded GGUF metadata checks as desktop. No provider-managed caches or sharded GGUF. Quarantine does not free disk space; the human-readable receipt stays in the recovery folder.
 
-**Quarantine does not reclaim disk space.** Permanent removal requires a separate action, and logical bytes are not a disk-savings estimate. Stop model-server/download activity before standalone cleanup. The application keeps a recovery receipt after closing; in-app restore/purge controls apply to the current session, and the receipt enables manual recovery afterwards without overwriting an existing model.
+All scanning, offline comparison and interactive TUI inventory remain read-only. The desktop preview and cleanup GIFs are included in README. Install desktop packages or the checksum-verified CLI script from GitHub Releases. Packages remain unsigned/ad-hoc and are not notarized.
 
-The scanner, comparison, CLI and TUI remain read-only. ModelCache Lens does not automatically choose cleanup candidates or delete Ollama layers, Hugging Face snapshots/Xet/shared blobs, LM Studio managed caches, manifests or other provider-owned data. The app and README point to each provider's native model-management tools instead.
-
-### Choose an interface
-
-- Download the native GPUI Kit desktop EXE, DMG, DEB or RPM for your platform.
-- Install the lightweight, still read-only CLI/TUI using the checksum-verified curl-based installer in the README. No desktop dependencies or manual CLI package download are needed.
-
-Verify SHA256SUMS for integrity. Desktop packages are unsigned or ad-hoc signed, not notarized. Linux requires compatible graphics drivers and a desktop portal. Neither installer scans or modifies existing model caches.
+See README for precise CLI options, safety limitations and recovery instructions.
